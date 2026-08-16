@@ -32,7 +32,8 @@ jest.mock('../../app/collection-watcher', () => ({
 }));
 
 jest.mock('../../cache/requestUids', () => ({
-  getRequestUid: (collectionPath, relativePath) => `${collectionPath}:${relativePath}`
+  getRequestUid: (collectionPath, relativePath) => `${collectionPath}:${relativePath}`,
+  getExampleUid: (requestPath, index) => `${requestPath}:example:${index}`
 }));
 
 const path = require('node:path');

@@ -14,6 +14,7 @@ export const buildRequestLocators = (page: Page) => ({
   bodyModeLabel: () => page.getByTestId('request-body-mode-label'),
   exampleBodyModeLabel: () => page.getByTestId('example-body-mode-label'),
   bodyEditor: () => page.getByTestId('request-body-editor'),
+  graphqlQueryEditor: () => page.getByLabel('Query Editor'),
   // File / Binary body table + the rendered file name(s).
   fileBodyTable: () => page.getByTestId('file-body-table'),
   fileBodyName: () => page.getByTestId('file-body-table').locator('.file-name'),

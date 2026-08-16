@@ -405,17 +405,23 @@ function safeWriteFileSync(filePath, data) {
 
 // Recursively copies a source <file/directory> to a destination <directory>.
 const copyPath = async (source, destination) => {
-  let targetPath = `${destination}/${path.basename(source)}`;
+  const targetPath = path.join(destination, path.basename(source));
 
-  const targetPathExists = await fsPromises.access(targetPath).then(() => true).catch(() => false);
+  const targetPathExists = await fsPromises.lstat(targetPath).then(() => true).catch((error) => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
   if (targetPathExists) {
     throw new Error(`Cannot copy, ${path.basename(source)} already exists in ${path.basename(destination)}`);
   }
 
   const copy = async (source, destination) => {
     const stat = await fsPromises.lstat(source);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Cannot copy symbolic link: ${source}`);
+    }
     if (stat.isDirectory()) {
-      await fsPromises.mkdir(destination, { recursive: true });
+      await fsPromises.mkdir(destination);
       const entries = await fsPromises.readdir(source);
       for (const entry of entries) {
         const srcPath = path.join(source, entry);
@@ -423,7 +429,7 @@ const copyPath = async (source, destination) => {
         await copy(srcPath, destPath);
       }
     } else {
-      await fsPromises.copyFile(source, destination);
+      await fsPromises.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
     }
   };
 
@@ -474,24 +480,6 @@ const moveCollectionDirectory = async (source, destination) => {
     }
     throw error;
   }
-};
-
-// Recursively gets paths.
-const getPaths = async (source) => {
-  let paths = [];
-  const _getPaths = async (source) => {
-    const stat = await fsPromises.lstat(source);
-    paths.push(source);
-    if (stat.isDirectory()) {
-      const entries = await fsPromises.readdir(source);
-      for (const entry of entries) {
-        const entryPath = path.join(source, entry);
-        await _getPaths(entryPath);
-      }
-    }
-  };
-  await _getPaths(source);
-  return paths;
 };
 
 /**
@@ -611,7 +599,6 @@ module.exports = {
   copyPath,
   removePath,
   moveCollectionDirectory,
-  getPaths,
   isLargeFile,
   generateUniqueName,
   getCollectionFormat,

@@ -8,7 +8,15 @@ import {
   updateWorkspaceLoadingState,
   setWorkspaceScratchCollection
 } from '../workspaces';
-import { createCollection, openMultipleCollections, openScratchCollectionEvent, mountCollection, hydrateCollectionWithUiStateSnapshot } from '../collections/actions';
+import {
+  createCollection,
+  openMultipleCollections,
+  openScratchCollectionEvent,
+  mountCollection,
+  hydrateCollectionWithUiStateSnapshot,
+  closeTabs,
+  removeCollection as removeCollectionAction
+} from '../collections/actions';
 import { removeCollection, addTransientDirectory, updateCollectionMountStatus, expandCollection, sortCollections } from '../collections';
 import { sanitizeName } from 'utils/common/regex';
 import { clearCollectionState } from '../openapi-sync';
@@ -26,6 +34,7 @@ import { hydrateMockServerInstances } from 'utils/mock-server/mock-server-instan
 import { hydrateTabs, getActiveTabFromSnapshot, hydrateSnapshotLookups, getCollectionSnapshotFromLookups, WORKSPACE_TAB_UID_SUFFIX_BY_TYPE } from 'utils/snapshot';
 import toast from 'react-hot-toast';
 import { closeAiSidebar } from '../chat';
+import { flattenItems } from 'utils/collections';
 
 const { ipcRenderer } = window;
 let snapshotHydrationTimer = null;
@@ -136,7 +145,7 @@ export const confirmWorkspaceCreation = (tempWorkspaceUid, workspaceName) => {
     // Clean up the temp workspace's scratch collection after IPC succeeds
     // (doing it before would leave a broken state if the IPC call fails)
     if (tempWorkspace.scratchCollectionUid) {
-      dispatch(removeCollection({ collectionUid: tempWorkspace.scratchCollectionUid }));
+      await dispatch(removeCollectionAction(tempWorkspace.scratchCollectionUid));
     }
 
     // Remove the temporary workspace
@@ -171,7 +180,7 @@ export const cancelWorkspaceCreation = (tempWorkspaceUid) => {
 
     // Clean up the scratch collection if one was mounted
     if (tempWorkspace.scratchCollectionUid) {
-      dispatch(removeCollection({ collectionUid: tempWorkspace.scratchCollectionUid }));
+      await dispatch(removeCollectionAction(tempWorkspace.scratchCollectionUid));
     }
 
     const wasActive = getState().workspaces.activeWorkspaceUid === tempWorkspaceUid;
@@ -324,6 +333,27 @@ export const removeCollectionFromWorkspaceAction = (workspaceUid, collectionPath
       const collection = collectionsState.collections.find(
         (c) => normalizePath(c.pathname) === normalizedCollectionPath
       );
+      const workspaceCollection = collection
+        ? workspace.collections?.find((wc) => normalizePath(wc.path) === normalizedCollectionPath)
+        : null;
+
+      if (collection && workspaceCollection) {
+        const openTabUids = getState().tabs.tabs
+          .filter((tab) => tab.collectionUid === collection.uid)
+          .map((tab) => tab.uid);
+        const transientItemUids = flattenItems(collection.items)
+          .filter((item) => item.isTransient)
+          .map((item) => item.uid);
+        await dispatch(closeTabs({
+          tabUids: [...new Set([...openTabUids, ...transientItemUids])],
+          recordRecentlyClosed: false
+        }));
+
+        const currentCollection = getState().collections.collections.find((item) => item.uid === collection.uid);
+        if (currentCollection && flattenItems(currentCollection.items).some((item) => item.isTransient)) {
+          throw new Error('Failed to clean up transient requests before removing the collection');
+        }
+      }
 
       await ipcRenderer.invoke('renderer:remove-collection-from-workspace',
         workspaceUid,
@@ -332,10 +362,6 @@ export const removeCollectionFromWorkspaceAction = (workspaceUid, collectionPath
         { deleteFiles });
 
       if (collection) {
-        const workspaceCollection = workspace.collections?.find(
-          (wc) => normalizePath(wc.path) === normalizedCollectionPath
-        );
-
         if (workspaceCollection) {
           dispatch(removeCollection({ collectionUid: collection.uid }));
           dispatch(clearCollectionState({ collectionUid: collection.uid }));
@@ -1090,7 +1116,7 @@ export const closeWorkspaceAction = (workspaceUid) => {
       await ipcRenderer.invoke('renderer:close-workspace', workspace.pathname);
 
       if (workspace.scratchCollectionUid) {
-        dispatch(removeCollection({ collectionUid: workspace.scratchCollectionUid }));
+        await dispatch(removeCollectionAction(workspace.scratchCollectionUid));
       }
 
       const wasActive = getState().workspaces.activeWorkspaceUid === workspaceUid;

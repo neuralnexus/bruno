@@ -117,6 +117,15 @@ describe('updateFileContent', () => {
     expect(item.draft.request).toEqual(firstDraft.request);
   });
 
+  test('marks bootstrap raw as user-authored after a File Mode edit', () => {
+    const state = reducer(
+      makeInitialState({ item: { rawIsTransientBootstrap: true } }),
+      updateFileContent({ collectionUid: COLLECTION_UID, itemUid: ITEM_UID, content: 'edited raw' })
+    );
+
+    expect(state.collections[0].items[0].draft.rawIsTransientBootstrap).toBeUndefined();
+  });
+
   test('does nothing for an unknown item', () => {
     const state = reducer(
       makeInitialState(),

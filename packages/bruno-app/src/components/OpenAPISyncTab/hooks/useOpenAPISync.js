@@ -53,7 +53,9 @@ const useOpenAPISync = (collection) => {
 
   // Flatten collection items including nested items in folders
   const allHttpItems = useMemo(() => {
-    return flattenItems(collection?.items || []).filter((item) => item.type === 'http-request');
+    return flattenItems(collection?.items || []).filter(
+      (item) => item.type === 'http-request' && !item.isTransient
+    );
   }, [collection?.items]);
 
   const httpItemCount = useMemo(() => {

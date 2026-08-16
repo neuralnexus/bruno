@@ -1,6 +1,8 @@
 import { test, expect } from '../../playwright';
-import { createTransientRequest, fillRequestUrl, closeAllCollections, createCollection, sendRequest, clickResponseAction, selectRequestPaneTab } from '../utils/page';
+import { createTransientRequest, fillRequestUrl, closeAllCollections, createCollection, sendRequest, clickResponseAction } from '../utils/page';
 import { buildCommonLocators } from '../utils/page/locators';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 const saveShortcut = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
 
@@ -50,6 +52,51 @@ test.describe.serial('Transient Requests', () => {
       const collectionItems = page.locator('.collection-item-name');
       await expect(collectionItems).toHaveCount(0);
     });
+  });
+
+  test('Transient IPC persists a safe bootstrap instead of renderer request data', async ({ page, electronApp }) => {
+    const userDataPath = await electronApp.evaluate(({ app }) => app.getPath('userData'));
+    const transientBase = path.join(userDataPath, 'tmp', 'transient');
+    const transientRoots = (await fs.promises.readdir(transientBase, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('bruno-') && !entry.name.startsWith('bruno-scratch-'));
+    expect(transientRoots).toHaveLength(1);
+
+    const targetPath = path.join(transientBase, transientRoots[0].name, 'Security Test.yml');
+    await page.evaluate(async (pathname) => {
+      await (window as any).ipcRenderer.invoke('renderer:new-request', pathname, {
+        uid: 'securitytestuid000001',
+        type: 'http-request',
+        name: 'Security Test',
+        filename: 'Security Test',
+        seq: 999,
+        tags: [],
+        examples: [],
+        request: {
+          method: 'GET',
+          url: 'https://secret.example?token=top-secret',
+          headers: [],
+          params: [],
+          body: {
+            mode: 'none',
+            json: null,
+            text: null,
+            xml: null,
+            sparql: null,
+            multipartForm: [],
+            formUrlEncoded: [],
+            file: []
+          },
+          vars: { req: [], res: [] },
+          assertions: [],
+          auth: { mode: 'inherit' }
+        },
+        settings: {}
+      });
+    }, targetPath);
+
+    const persistedContent = await fs.promises.readFile(targetPath, 'utf8');
+    expect(persistedContent).toContain('https://example.invalid');
+    expect(persistedContent).not.toContain('top-secret');
   });
 
   test('Create transient GraphQL request - should not appear in sidebar', async ({ page }) => {

@@ -1,5 +1,18 @@
+jest.mock('nanoid', () => {
+  let counter = 0;
+  return { customAlphabet: () => () => `test-uid-${counter += 1}` };
+});
+
 const { describe, it, expect } = require('@jest/globals');
-import { mergeHeaders, transformRequestToSaveToFilesystem, getCollectionItemCounts } from './index';
+import {
+  mergeHeaders,
+  transformRequestToSaveToFilesystem,
+  getCollectionItemCounts,
+  refreshUidsInItem,
+  hasRequestChanges,
+  hasStructuredRequestChanges,
+  findParentItemInCollection
+} from './index';
 
 describe('mergeHeaders', () => {
   it('should include headers from collection, folder and request (with correct precedence)', () => {
@@ -84,6 +97,165 @@ describe('transformRequestToSaveToFilesystem', () => {
 
     expect(transformed.request.params[0].annotations).toEqual([{ name: 'param-note', value: 'keep me' }]);
     expect(transformed.request.headers[0].annotations).toEqual([{ name: 'header-note', value: 'keep me' }]);
+  });
+});
+
+describe('refreshUidsInItem', () => {
+  it('refreshes variables and example-owned identifiers', () => {
+    const item = {
+      uid: 'source',
+      request: {
+        headers: [],
+        params: [],
+        vars: {
+          req: [{ uid: 'request-var' }],
+          res: [{ uid: 'response-var' }]
+        },
+        body: { multipartForm: [], formUrlEncoded: [], file: [], ws: [] },
+        assertions: []
+      },
+      examples: [{
+        uid: 'example',
+        itemUid: 'source',
+        request: {
+          headers: [{ uid: 'example-header' }],
+          params: [],
+          vars: { req: [], res: [] },
+          body: { multipartForm: [], formUrlEncoded: [], file: [], ws: [] },
+          assertions: []
+        },
+        response: { headers: [{ uid: 'response-header' }] }
+      }]
+    };
+
+    const refreshed = refreshUidsInItem(item);
+
+    expect(refreshed.uid).not.toBe('source');
+    expect(refreshed.request.vars.req[0].uid).not.toBe('request-var');
+    expect(refreshed.request.vars.res[0].uid).not.toBe('response-var');
+    expect(refreshed.examples[0].uid).not.toBe('example');
+    expect(refreshed.examples[0].itemUid).toBe(refreshed.uid);
+    expect(refreshed.examples[0].request.headers[0].uid).not.toBe('example-header');
+    expect(refreshed.examples[0].response.headers[0].uid).not.toBe('response-header');
+  });
+});
+
+describe('hasRequestChanges', () => {
+  it('keeps a duplicated transient request unsaved even before further edits', () => {
+    expect(hasRequestChanges({ isTransientDuplicate: true, draft: null })).toBe(true);
+  });
+});
+
+describe('hasStructuredRequestChanges', () => {
+  const item = {
+    uid: 'duplicate',
+    type: 'http-request',
+    name: 'Request copy',
+    seq: 1,
+    tags: [],
+    settings: {},
+    examples: [],
+    request: {
+      method: 'GET',
+      url: 'https://example.com',
+      params: [],
+      headers: [],
+      auth: { mode: 'none' },
+      body: { mode: 'none' },
+      script: {},
+      vars: {},
+      assertions: [],
+      tests: '',
+      docs: ''
+    },
+    raw: 'original raw',
+    isTransientDuplicate: true
+  };
+
+  it('ignores raw-only draft changes and transient metadata', () => {
+    const duplicate = {
+      ...item,
+      draft: { ...item, raw: 'edited raw' }
+    };
+
+    expect(hasStructuredRequestChanges(duplicate)).toBe(false);
+  });
+
+  it('detects semantic edits made after duplication', () => {
+    const duplicate = {
+      ...item,
+      draft: { ...item, request: { ...item.request, url: 'https://example.com/edited' } }
+    };
+
+    expect(hasStructuredRequestChanges(duplicate)).toBe(true);
+  });
+
+  it('ignores rehydrated example and nested request uids', () => {
+    const example = {
+      uid: 'example-original',
+      itemUid: item.uid,
+      name: 'Example',
+      request: { headers: [{ uid: 'header-original', name: 'x-test', value: '1', enabled: true }] },
+      response: { headers: [{ uid: 'response-header-original', name: 'content-type', value: 'text/plain' }] }
+    };
+    const duplicate = {
+      ...item,
+      examples: [example],
+      draft: {
+        ...item,
+        examples: [{
+          ...example,
+          uid: 'example-rehydrated',
+          itemUid: 'rehydrated-item',
+          request: { headers: [{ ...example.request.headers[0], uid: 'header-rehydrated' }] },
+          response: { headers: [{ ...example.response.headers[0], uid: 'response-header-rehydrated' }] }
+        }]
+      }
+    };
+
+    expect(hasStructuredRequestChanges(duplicate)).toBe(false);
+  });
+});
+
+describe('findParentItemInCollection', () => {
+  it('uses the source request current parent instead of a stale logical folder uid', () => {
+    const duplicate = {
+      uid: 'duplicate',
+      type: 'http-request',
+      logicalParentUid: 'old-folder',
+      logicalSourceItemUid: 'source'
+    };
+    const collection = {
+      items: [
+        { uid: 'old-folder', type: 'folder', items: [] },
+        {
+          uid: 'new-folder',
+          type: 'folder',
+          items: [{ uid: 'source', type: 'http-request' }]
+        },
+        duplicate
+      ]
+    };
+
+    expect(findParentItemInCollection(collection, duplicate.uid)?.uid).toBe('new-folder');
+  });
+
+  it('treats a source moved to the collection root as root-level', () => {
+    const duplicate = {
+      uid: 'duplicate',
+      type: 'http-request',
+      logicalParentUid: 'old-folder',
+      logicalSourceItemUid: 'source'
+    };
+    const collection = {
+      items: [
+        { uid: 'old-folder', type: 'folder', items: [] },
+        { uid: 'source', type: 'http-request' },
+        duplicate
+      ]
+    };
+
+    expect(findParentItemInCollection(collection, duplicate.uid)).toBeNull();
   });
 });
 

@@ -19,7 +19,7 @@ const {
 
 const { uuid } = require('../utils/common');
 const { parseValueByDataType } = require('@usebruno/common/utils');
-const { getRequestUid } = require('../cache/requestUids');
+const { getRequestUid, deleteRequestUidsUnderPath } = require('../cache/requestUids');
 const { decryptStringSafe } = require('../utils/encryption');
 const { setBrunoConfig, getBrunoConfig } = require('../store/bruno-config');
 const EnvironmentSecretsStore = require('../store/env-secrets');
@@ -51,6 +51,15 @@ const unstageFromCache = (collectionPath, pathname) => {
     index.unstagePath(collectionPath, pathname);
   } catch (err) {
     console.error('[collection-watcher] cache unstage failed for', pathname, err);
+  }
+};
+const unstageSubtreeFromCache = (collectionPath, pathname) => {
+  const index = fileIndexByCollection.get(collectionPath);
+  if (!index) return;
+  try {
+    index.unstageSubtree(collectionPath, pathname);
+  } catch (err) {
+    console.error('[collection-watcher] cache subtree unstage failed for', pathname, err);
   }
 };
 
@@ -622,6 +631,17 @@ const unlink = (win, pathname, collectionUid, collectionPath) => {
     if (!fs.existsSync(collectionPath)) {
       return;
     }
+    if (fs.existsSync(pathname)) {
+      try {
+        // A case-only rename leaves the old spelling resolvable on case-insensitive
+        // filesystems. Process that unlink, but ignore genuinely stale events.
+        if (path.basename(fs.realpathSync.native(pathname)) === path.basename(pathname)) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
     console.log(`watcher unlink: ${pathname}`);
     // drop the file from the snapshot regardless of type (request/env/config/folder root)
     unstageFromCache(collectionPath, pathname);
@@ -653,6 +673,7 @@ const unlink = (win, pathname, collectionUid, collectionPath) => {
         }
       };
       win.webContents.send('main:collection-tree-updated', 'unlink', file);
+      deleteRequestUidsUnderPath(pathname, { caseSensitive: true });
     }
   } catch (err) {
     console.error(`Error processing unlink event for: ${pathname}`, err);
@@ -663,6 +684,15 @@ const unlinkDir = async (win, pathname, collectionUid, collectionPath) => {
   try {
     if (!fs.existsSync(collectionPath)) {
       return;
+    }
+    if (fs.existsSync(pathname)) {
+      try {
+        if (path.basename(fs.realpathSync.native(pathname)) === path.basename(pathname)) {
+          return;
+        }
+      } catch {
+        return;
+      }
     }
     const envDirectory = path.join(collectionPath, 'environments');
 
@@ -694,7 +724,9 @@ const unlinkDir = async (win, pathname, collectionUid, collectionPath) => {
         name
       }
     };
+    unstageSubtreeFromCache(collectionPath, pathname);
     win.webContents.send('main:collection-tree-updated', 'unlinkDir', directory);
+    deleteRequestUidsUnderPath(pathname, { caseSensitive: true });
   } catch (err) {
     console.error(`Error processing unlinkDir event for: ${pathname}`, err);
   }
@@ -732,6 +764,8 @@ class CollectionWatcher {
     this.watchers = {};
     this.loadingStates = {};
     this.tempDirectoryMap = {};
+    this.tempWatcherReadyPromises = {};
+    this.tempWatcherReadyRejectors = {};
   }
 
   // Initialize loading state tracking for a collection
@@ -910,8 +944,14 @@ class CollectionWatcher {
 
   removeWatcher(watchPath, win, collectionUid) {
     const existingWatcher = this.watchers[watchPath];
+    const closePromises = [];
+    let cleanupPromise;
     if (existingWatcher) {
-      existingWatcher.close();
+      try {
+        closePromises.push(Promise.resolve(existingWatcher.close()));
+      } catch (error) {
+        closePromises.push(Promise.reject(error));
+      }
     }
     this.watchers[watchPath] = null;
 
@@ -920,15 +960,35 @@ class CollectionWatcher {
     dotEnvWatcher.removeCollectionWatcher(watchPath);
 
     const tempDirectoryPath = this.tempDirectoryMap[watchPath];
-    if (tempDirectoryPath && this.watchers[tempDirectoryPath]) {
-      this.watchers[tempDirectoryPath].close();
+    if (tempDirectoryPath) {
+      this.tempWatcherReadyRejectors[tempDirectoryPath]?.(
+        new Error(`Transient watcher closed before it was ready: ${tempDirectoryPath}`)
+      );
+      if (this.watchers[tempDirectoryPath]) {
+        closePromises.push(Promise.resolve(this.watchers[tempDirectoryPath].close()));
+      }
       delete this.watchers[tempDirectoryPath];
+      delete this.tempWatcherReadyPromises[tempDirectoryPath];
+      delete this.tempWatcherReadyRejectors[tempDirectoryPath];
       delete this.tempDirectoryMap[watchPath];
+      cleanupPromise = Promise.allSettled(closePromises)
+        .then(() => fs.promises.rm(tempDirectoryPath, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 50
+        }))
+        .catch((error) => {
+          console.error(`Failed to remove transient directory ${tempDirectoryPath}:`, error);
+        });
+    } else {
+      cleanupPromise = Promise.allSettled(closePromises);
     }
 
     if (collectionUid) {
       this.cleanupLoadingState(collectionUid);
     }
+    return cleanupPromise;
   }
 
   getWatcherByItemPath(itemPath) {
@@ -974,8 +1034,8 @@ class CollectionWatcher {
   // Add watcher for transient directory
   // The tempDirectoryPath is stored in this.tempDirectoryMap[collectionPath] so removeWatcher can clean it up
   addTempDirectoryWatcher(win, tempDirectoryPath, collectionUid, collectionPath) {
-    if (this.watchers[tempDirectoryPath]) {
-      this.watchers[tempDirectoryPath].close();
+    if (this.tempWatcherReadyPromises[tempDirectoryPath]) {
+      return this.tempWatcherReadyPromises[tempDirectoryPath];
     }
 
     // Store the mapping from collectionPath to tempDirectoryPath for cleanup in removeWatcher
@@ -1050,12 +1110,38 @@ class CollectionWatcher {
 
     watcher
       .on('add', (pathname) => addTempFile(pathname))
-      .on('unlink', (pathname) => unlinkTempFile(pathname))
-      .on('error', (error) => {
-        console.error(`An error occurred in the temp directory watcher for: ${tempDirectoryPath}`, error);
+      .on('unlink', (pathname) => unlinkTempFile(pathname));
+
+    let rejectReady;
+    const readyPromise = new Promise((resolve, reject) => {
+      rejectReady = reject;
+      let ready = false;
+      watcher.once('ready', () => {
+        ready = true;
+        delete this.tempWatcherReadyRejectors[tempDirectoryPath];
+        resolve();
       });
+      watcher.on('error', (error) => {
+        console.error(`An error occurred in the temp directory watcher for: ${tempDirectoryPath}`, error);
+        if (!ready) {
+          reject(error);
+        }
+      });
+    }).catch((error) => {
+      watcher.close();
+      delete this.watchers[tempDirectoryPath];
+      delete this.tempWatcherReadyPromises[tempDirectoryPath];
+      delete this.tempWatcherReadyRejectors[tempDirectoryPath];
+      if (this.tempDirectoryMap[collectionPath] === tempDirectoryPath) {
+        this.removeWatcher(collectionPath, win, collectionUid);
+      }
+      throw error;
+    });
 
     this.watchers[tempDirectoryPath] = watcher;
+    this.tempWatcherReadyRejectors[tempDirectoryPath] = rejectReady;
+    this.tempWatcherReadyPromises[tempDirectoryPath] = readyPromise;
+    return readyPromise;
   }
 
   getAllWatcherPaths() {
@@ -1065,15 +1151,29 @@ class CollectionWatcher {
   }
 
   closeAllWatchers() {
-    const pending = [];
-    for (const [watchPath, watcher] of Object.entries(this.watchers)) {
+    const closePromises = [];
+    for (const [tempDirectoryPath, rejectReady] of Object.entries(this.tempWatcherReadyRejectors)) {
+      rejectReady(new Error(`Transient watcher closed before it was ready: ${tempDirectoryPath}`));
+    }
+    for (const watcher of Object.values(this.watchers)) {
       try {
         const result = watcher?.close();
-        if (result && typeof result.then === 'function') pending.push(result);
+        if (result && typeof result.then === 'function') closePromises.push(result);
       } catch (err) {}
     }
+    const tempDirectoryPaths = Object.values(this.tempDirectoryMap);
     this.watchers = {};
-    return Promise.allSettled(pending);
+    this.tempWatcherReadyPromises = {};
+    this.tempWatcherReadyRejectors = {};
+    this.tempDirectoryMap = {};
+    return Promise.allSettled(closePromises).then(() => Promise.allSettled(
+      tempDirectoryPaths.map((tempDirectoryPath) => fs.promises.rm(tempDirectoryPath, {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 50
+      }))
+    ));
   }
 }
 

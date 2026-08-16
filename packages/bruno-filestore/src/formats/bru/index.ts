@@ -131,7 +131,6 @@ export const parseBruRequest = (data: string | any, parsed: boolean = false): an
     }
     return transformedJson;
   } catch (error) {
-    console.log('parseBruRequest error', error);
     throw error;
   }
 };

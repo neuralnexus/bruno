@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import get from 'lodash/get';
 import { useTheme } from 'providers/Theme';
 import { useDispatch, useSelector } from 'react-redux';
@@ -6,6 +7,8 @@ import { saveFile } from 'providers/ReduxStore/slices/collections/actions';
 import { IconDeviceFloppy } from '@tabler/icons';
 import { toggleCollectionFileMode, updateFileContent } from 'providers/ReduxStore/slices/collections';
 import { usePersistedState } from 'hooks/usePersistedState';
+import { transformRequestToSaveToFilesystem } from 'utils/collections';
+import toast from 'react-hot-toast';
 
 const FileEditor = ({ item, collection }) => {
   const dispatch = useDispatch();
@@ -14,6 +17,36 @@ const FileEditor = ({ item, collection }) => {
   const [scroll, setScroll] = usePersistedState({ key: `file-mode-scroll-${item.uid}`, default: 0 });
 
   const content = item.draft ? item.draft.raw : item.raw || '';
+
+  useEffect(() => {
+    if (!collection.fileMode || !item.draft?.rawIsTransientBootstrap) return;
+
+    let active = true;
+    window.ipcRenderer
+      .invoke('renderer:stringify-request', transformRequestToSaveToFilesystem(item), collection.format)
+      .then((raw) => {
+        if (!active) return;
+        dispatch(updateFileContent({ content: raw, itemUid: item.uid, collectionUid: collection.uid }));
+      })
+      .catch(() => {
+        if (active) {
+          toast.error('Request could not be opened in File Mode');
+          dispatch(toggleCollectionFileMode({ collectionUid: collection.uid }));
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [collection.fileMode, collection.format, collection.uid, dispatch, item]);
+
+  if (item.draft?.rawIsTransientBootstrap) {
+    return (
+      <div className="flex flex-grow items-center justify-center text-muted" data-testid="file-mode-materializing">
+        Preparing File Mode...
+      </div>
+    );
+  }
 
   const onEdit = (value) => {
     dispatch(

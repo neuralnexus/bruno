@@ -3,12 +3,85 @@ import each from 'lodash/each';
 import filter from 'lodash/filter';
 import { createListenerMiddleware } from '@reduxjs/toolkit';
 import { removeTaskFromQueue } from 'providers/ReduxStore/slices/app';
-import { addTab } from 'providers/ReduxStore/slices/tabs';
-import { collectionAddFileEvent, collectionChangeFileEvent, collectionLoadedFromTree } from 'providers/ReduxStore/slices/collections';
+import { addTab, makeTabPermanent } from 'providers/ReduxStore/slices/tabs';
+import {
+  collectionAddFileEvent,
+  collectionChangeFileEvent,
+  collectionLoadedFromTree,
+  restoreDuplicatedRequest,
+  restoreTransientRequest
+} from 'providers/ReduxStore/slices/collections';
 import { findCollectionByUid, findItemInCollectionByPathname, getDefaultRequestPaneTab, findItemInCollectionByItemUid } from 'utils/collections/index';
 import { taskTypes } from './utils';
 
 const taskMiddleware = createListenerMiddleware();
+
+const openQueuedRequests = (collectionUid, listenerApi) => {
+  const openRequestTasks = filter(listenerApi.getState().app.taskQueue, { type: taskTypes.OPEN_REQUEST });
+  each(openRequestTasks, (task) => {
+    if (collectionUid !== task.collectionUid) return;
+
+    let state = listenerApi.getState();
+    let collection = findCollectionByUid(state.collections.collections, collectionUid);
+    if (!collection || collection.mountStatus !== 'mounted') return;
+    if (collection.isLoading && !task.duplicateRequest && !task.transientRequest) return;
+
+    let item = findItemInCollectionByPathname(collection, task.itemPathname);
+    if (!item) return;
+
+    if (task.transientRequest) {
+      listenerApi.dispatch(
+        restoreTransientRequest({
+          collectionUid,
+          itemPathname: task.itemPathname,
+          draftSnapshot: task.transientRequest.draftSnapshot
+        })
+      );
+
+      state = listenerApi.getState();
+      collection = findCollectionByUid(state.collections.collections, collectionUid);
+      item = collection ? findItemInCollectionByPathname(collection, task.itemPathname) : null;
+      if (!item?.isTransient) return;
+    }
+
+    if (task.duplicateRequest) {
+      listenerApi.dispatch(
+        restoreDuplicatedRequest({
+          collectionUid,
+          itemPathname: task.itemPathname,
+          logicalParentUid: task.duplicateRequest.logicalParentUid,
+          logicalSourceItemUid: task.duplicateRequest.logicalSourceItemUid,
+          hasFileModeDraft: task.duplicateRequest.hasFileModeDraft,
+          draftSnapshot: task.duplicateRequest.draftSnapshot
+        })
+      );
+
+      state = listenerApi.getState();
+      collection = findCollectionByUid(state.collections.collections, collectionUid);
+      item = collection ? findItemInCollectionByPathname(collection, task.itemPathname) : null;
+      if (!item?.isTransientDuplicate) return;
+
+      const sourceTabExists = state.tabs.tabs.some((tab) => tab.uid === task.duplicateRequest.sourceTabUid);
+      if (sourceTabExists) {
+        listenerApi.dispatch(makeTabPermanent({ uid: task.duplicateRequest.sourceTabUid }));
+      }
+    }
+
+    listenerApi.dispatch(
+      addTab({
+        uid: item.uid,
+        collectionUid: collection.uid,
+        type: item.type,
+        pathname: item.pathname,
+        requestPaneTab: getDefaultRequestPaneTab(item),
+        preview: task?.preview ?? true,
+        replacePreview: task?.replacePreview ?? true,
+        ...(item.isTransient ? { isTransient: true } : {})
+      })
+    );
+    listenerApi.dispatch(removeTaskFromQueue({ taskUid: task.uid }));
+  });
+};
 
 /*
  * When a new request is created in the app, a task to open the request is added to the queue.
@@ -20,29 +93,8 @@ const taskMiddleware = createListenerMiddleware();
 taskMiddleware.startListening({
   actionCreator: collectionAddFileEvent,
   effect: (action, listenerApi) => {
-    const state = listenerApi.getState();
     const collectionUid = get(action, 'payload.file.meta.collectionUid');
-
-    const openRequestTasks = filter(state.app.taskQueue, { type: taskTypes.OPEN_REQUEST });
-    each(openRequestTasks, (task) => {
-      if (collectionUid !== task.collectionUid) return;
-      const collection = findCollectionByUid(state.collections.collections, collectionUid);
-      if (!collection || collection.mountStatus !== 'mounted' || collection.isLoading) return;
-      const item = findItemInCollectionByPathname(collection, task.itemPathname);
-      if (!item) return;
-      listenerApi.dispatch(
-        addTab({
-          uid: item.uid,
-          collectionUid: collection.uid,
-          type: item.type,
-          pathname: item.pathname,
-          requestPaneTab: getDefaultRequestPaneTab(item),
-          preview: task?.preview ?? true,
-          ...(item.isTransient ? { isTransient: true } : {})
-        })
-      );
-      listenerApi.dispatch(removeTaskFromQueue({ taskUid: task.uid }));
-    });
+    openQueuedRequests(collectionUid, listenerApi);
   }
 });
 
@@ -50,29 +102,8 @@ taskMiddleware.startListening({
 taskMiddleware.startListening({
   actionCreator: collectionLoadedFromTree,
   effect: (action, listenerApi) => {
-    const state = listenerApi.getState();
     const collectionUid = get(action, 'payload.collectionUid');
-
-    const openRequestTasks = filter(state.app.taskQueue, { type: taskTypes.OPEN_REQUEST });
-    each(openRequestTasks, (task) => {
-      if (collectionUid !== task.collectionUid) return;
-      const collection = findCollectionByUid(state.collections.collections, collectionUid);
-      if (!collection || collection.mountStatus !== 'mounted' || collection.isLoading) return;
-      const item = findItemInCollectionByPathname(collection, task.itemPathname);
-      if (!item) return;
-      listenerApi.dispatch(
-        addTab({
-          uid: item.uid,
-          collectionUid: collection.uid,
-          type: item.type,
-          pathname: item.pathname,
-          requestPaneTab: getDefaultRequestPaneTab(item),
-          preview: task?.preview ?? true,
-          ...(item.isTransient ? { isTransient: true } : {})
-        })
-      );
-      listenerApi.dispatch(removeTaskFromQueue({ taskUid: task.uid }));
-    });
+    openQueuedRequests(collectionUid, listenerApi);
   }
 });
 

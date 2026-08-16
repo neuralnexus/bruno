@@ -73,6 +73,7 @@ export const tabsSlice = createSlice({
         type,
         requestPaneTab,
         preview,
+        replacePreview = true,
         exampleUid,
         itemUid,
         pathname,
@@ -138,7 +139,10 @@ export const tabsSlice = createSlice({
       }
 
       const lastTab = state.tabs[state.tabs.length - 1];
-      if (state.tabs.length > 0 && lastTab.preview && lastTab.collectionUid === collectionUid) {
+      if (!replacePreview && lastTab?.preview && lastTab.collectionUid === collectionUid) {
+        lastTab.preview = false;
+      }
+      if (replacePreview && state.tabs.length > 0 && lastTab.preview && lastTab.collectionUid === collectionUid) {
         state.tabs[state.tabs.length - 1] = {
           uid,
           collectionUid,
@@ -397,13 +401,14 @@ export const tabsSlice = createSlice({
     closeTabs: (state, action) => {
       const activeTab = find(state.tabs, (t) => t.uid === state.activeTabUid);
       const tabUids = action.payload.tabUids || [];
+      const recordRecentlyClosed = action.payload.recordRecentlyClosed !== false;
 
       // Push closed tabs onto the recently closed stack (LIFO)
       // Exclude transient requests — they have no persisted file and can't be reopened
       const closedTabs = state.tabs.filter((t) =>
         tabUids.includes(t.uid) && !NON_CLOSABLE_TAB_TYPES.includes(t.type) && !t.isTransient
       );
-      if (closedTabs.length > 0) {
+      if (recordRecentlyClosed && closedTabs.length > 0) {
         state.recentlyClosedTabs.push(...closedTabs);
         // Trim to max size
         if (state.recentlyClosedTabs.length > MAX_RECENTLY_CLOSED_TABS) {
@@ -438,21 +443,6 @@ export const tabsSlice = createSlice({
 
       if (!state.tabs || !state.tabs.length) {
         state.activeTabUid = null;
-      }
-    },
-    closeAllCollectionTabs: (state, action) => {
-      const { collectionUid } = action.payload;
-      const prevActiveTabUid = state.activeTabUid;
-      state.tabs = filter(state.tabs, (t) => t.collectionUid !== collectionUid);
-
-      const activeTabStillExists = state.tabs.some((t) => t.uid === prevActiveTabUid);
-      if (!activeTabStillExists) {
-        if (state.tabs.length === 0) {
-          state.activeTabUid = null;
-        } else {
-          const overviewTab = find(state.tabs, (t) => t.type === 'workspaceOverview');
-          state.activeTabUid = overviewTab ? overviewTab.uid : last(state.tabs).uid;
-        }
       }
     },
     makeTabPermanent: (state, action) => {
@@ -551,13 +541,13 @@ export const tabsSlice = createSlice({
       const { collection, tabs: snapshotTabs, activeTab } = action.payload;
       const collectionUid = collection.uid;
 
-      const activeTabWasInCollection = state.tabs.some(
-        (t) => t.uid === state.activeTabUid && t.collectionUid === collectionUid
-      );
+      const existingActiveTab = state.tabs.find((t) => t.uid === state.activeTabUid);
+      const activeTabWasInCollection = existingActiveTab?.collectionUid === collectionUid;
+      const activeTransientTabWasPreserved = activeTabWasInCollection && existingActiveTab.isTransient;
 
-      state.tabs = state.tabs.filter((t) => t.collectionUid !== collectionUid);
+      state.tabs = state.tabs.filter((t) => t.collectionUid !== collectionUid || t.isTransient);
 
-      if (activeTabWasInCollection) {
+      if (activeTabWasInCollection && !activeTransientTabWasPreserved) {
         state.activeTabUid = null;
       }
 
@@ -575,7 +565,7 @@ export const tabsSlice = createSlice({
         if (normalizeMockTabType(tab.type) === 'mock-server' && tab.mockServerUid) {
           const existingTab = findMockServerTab(state.tabs, tab.mockServerUid);
           if (existingTab) {
-            if (checkIsActiveTab(tab, activeTab, collection)) {
+            if (!activeTransientTabWasPreserved && checkIsActiveTab(tab, activeTab, collection)) {
               state.activeTabUid = ensureTabUid(existingTab);
             }
             return;
@@ -585,7 +575,7 @@ export const tabsSlice = createSlice({
 
         state.tabs.push(tab);
 
-        if (checkIsActiveTab(tab, activeTab, collection)) {
+        if (!activeTransientTabWasPreserved && checkIsActiveTab(tab, activeTab, collection)) {
           state.activeTabUid = tab.uid;
         }
       });
@@ -650,7 +640,6 @@ export const {
   setFocusErrorLine,
   clearFocusErrorLine,
   closeTabs,
-  closeAllCollectionTabs,
   makeTabPermanent,
   clearOpenInEditMode,
   collapseRequestPane,

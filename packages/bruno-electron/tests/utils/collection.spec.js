@@ -1,5 +1,93 @@
 const path = require('path');
-const { parseBruFileMeta, wrapAndJoinScripts, mergeScripts } = require('../../src/utils/collection');
+const {
+  parseBruFileMeta,
+  wrapAndJoinScripts,
+  mergeScripts,
+  getTreePathFromCollectionToItem
+} = require('../../src/utils/collection');
+
+describe('getTreePathFromCollectionToItem', () => {
+  test('uses a transient duplicate logical parent for inherited request settings', () => {
+    const duplicate = {
+      uid: 'duplicate',
+      type: 'http-request',
+      logicalParentUid: 'inner-folder',
+      logicalSourceItemUid: 'source'
+    };
+    const collection = {
+      items: [
+        {
+          uid: 'outer-folder',
+          type: 'folder',
+          items: [{
+            uid: 'inner-folder',
+            type: 'folder',
+            items: [{ uid: 'source', type: 'http-request' }]
+          }]
+        },
+        {
+          uid: 'transient-folder',
+          type: 'folder',
+          isTransient: true,
+          items: [duplicate]
+        }
+      ]
+    };
+
+    expect(getTreePathFromCollectionToItem(collection, duplicate).map((item) => item.uid)).toEqual([
+      'outer-folder',
+      'inner-folder',
+      'duplicate'
+    ]);
+  });
+
+  test('treats an explicit null logical parent as the collection root', () => {
+    const duplicate = {
+      uid: 'duplicate',
+      type: 'http-request',
+      logicalParentUid: null
+    };
+    const collection = {
+      items: [{
+        uid: 'transient-folder',
+        type: 'folder',
+        isTransient: true,
+        items: [duplicate]
+      }]
+    };
+
+    expect(getTreePathFromCollectionToItem(collection, duplicate)).toEqual([duplicate]);
+  });
+
+  test('falls back to the source request parent after the folder uid changes', () => {
+    const duplicate = {
+      uid: 'duplicate',
+      type: 'http-request',
+      logicalParentUid: 'old-folder-uid',
+      logicalSourceItemUid: 'source'
+    };
+    const collection = {
+      items: [
+        {
+          uid: 'old-folder-uid',
+          type: 'folder',
+          items: []
+        },
+        {
+          uid: 'renamed-folder-uid',
+          type: 'folder',
+          items: [{ uid: 'source', type: 'http-request' }]
+        },
+        duplicate
+      ]
+    };
+
+    expect(getTreePathFromCollectionToItem(collection, duplicate).map((item) => item.uid)).toEqual([
+      'renamed-folder-uid',
+      'duplicate'
+    ]);
+  });
+});
 
 describe('parseBruFileMeta', () => {
   test('parses valid meta block correctly', () => {

@@ -442,6 +442,19 @@ const findItemInCollection = (collection, itemUid) => {
 
 const findParentItemInCollection = (collection, itemUid) => {
   let flattenedItems = flattenItems(collection.items);
+  const item = findItem(flattenedItems, itemUid);
+
+  if (item && Object.prototype.hasOwnProperty.call(item, 'logicalParentUid')) {
+    const logicalSource = findItem(flattenedItems, item.logicalSourceItemUid);
+    if (logicalSource) {
+      return find(flattenedItems, (candidate) => {
+        return candidate.items && find(candidate.items, (child) => child.uid === logicalSource.uid);
+      }) || null;
+    }
+
+    if (!item.logicalParentUid) return null;
+    return findItem(flattenedItems, item.logicalParentUid) || null;
+  }
 
   return find(flattenedItems, (item) => {
     return item.items && find(item.items, (i) => i.uid === itemUid);

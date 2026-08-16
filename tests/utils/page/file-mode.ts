@@ -78,6 +78,11 @@ export const setFileModeRaw = async (page: Page, content: string) => {
   });
 };
 
+export const getFileModeRaw = async (page: Page): Promise<string> => {
+  const editor = buildFileModeLocators(page).editor();
+  return editor.evaluate((el: any) => el.CodeMirror.getValue());
+};
+
 // Fill and submit the transient "Save Request" modal. When the active collection is a scratch
 // collection the modal opens on a "Select Collection" step first; pass `collectionName` to pick
 // the target and advance to the name form.

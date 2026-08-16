@@ -71,7 +71,7 @@ const mergeTreeItems = (existingItems, newItems) => {
     if (item && item.uid) existingByUid.set(item.uid, item);
   }
 
-  return newItems.map((newItem) => {
+  const mergedItems = newItems.map((newItem) => {
     const existing = existingByUid.get(newItem.uid);
     if (!existing) return newItem;
 
@@ -99,6 +99,15 @@ const mergeTreeItems = (existingItems, newItems) => {
     merged.draft = draftMatchesFile ? null : (existing.draft || null);
     return merged;
   });
+
+  const newItemUids = new Set(newItems.map((item) => item?.uid).filter(Boolean));
+  for (const existingItem of existingItems) {
+    if (existingItem?.isTransient && !newItemUids.has(existingItem.uid)) {
+      mergedItems.push(existingItem);
+    }
+  }
+
+  return mergedItems;
 };
 
 // gRPC status code meanings
@@ -337,6 +346,7 @@ export const collectionsSlice = createSlice({
     },
     removeCollection: (state, action) => {
       state.collections = filter(state.collections, (c) => c.uid !== action.payload.collectionUid);
+      if (state.tempDirectories) delete state.tempDirectories[action.payload.collectionUid];
     },
     sortCollections: (state, action) => {
       state.collectionSortOrder = action.payload.order;
@@ -2895,6 +2905,86 @@ export const collectionsSlice = createSlice({
       delete collection._scriptEnvBaseline;
       delete collection._scriptCollVarBaseline;
     },
+    restoreDuplicatedRequest: (state, action) => {
+      const {
+        collectionUid,
+        itemPathname,
+        logicalParentUid,
+        logicalSourceItemUid,
+        hasFileModeDraft,
+        draftSnapshot
+      } = action.payload;
+      const collection = findCollectionByUid(state.collections, collectionUid);
+      if (!collection) return;
+
+      const item = findItemInCollectionByPathname(collection, itemPathname);
+      if (!item?.isTransient) return;
+
+      const targetIdentity = {
+        uid: item.uid,
+        name: draftSnapshot.name,
+        seq: item.seq,
+        filename: item.filename,
+        pathname: item.pathname,
+        isTransient: true
+      };
+      Object.assign(item, cloneDeep(draftSnapshot), targetIdentity, {
+        raw: draftSnapshot.raw,
+        isTransientDuplicate: true,
+        logicalParentUid,
+        logicalSourceItemUid,
+        hasFileModeDraft
+      });
+
+      const draft = cloneDeep(draftSnapshot);
+      draft.uid = item.uid;
+      draft.name = item.name;
+      draft.seq = item.seq;
+      draft.filename = item.filename;
+      draft.pathname = item.pathname;
+      draft.isTransient = true;
+      delete draft.draft;
+      each(item.examples, (example) => (example.itemUid = item.uid));
+      each(draft.examples, (example) => (example.itemUid = item.uid));
+
+      item.draft = draft;
+    },
+    restoreTransientRequest: (state, action) => {
+      const { collectionUid, itemPathname, draftSnapshot } = action.payload;
+      const collection = findCollectionByUid(state.collections, collectionUid);
+      if (!collection) return;
+
+      const item = findItemInCollectionByPathname(collection, itemPathname);
+      if (!item?.isTransient) return;
+
+      const targetIdentity = {
+        uid: item.uid,
+        name: draftSnapshot.name,
+        seq: item.seq,
+        filename: item.filename,
+        pathname: item.pathname,
+        isTransient: true
+      };
+      const restoredSnapshot = {
+        ...cloneDeep(item),
+        ...cloneDeep(draftSnapshot),
+        request: { ...cloneDeep(item.request), ...cloneDeep(draftSnapshot.request) }
+      };
+      Object.assign(item, restoredSnapshot, targetIdentity);
+      item.rawIsTransientBootstrap = true;
+      delete item.isTransientDuplicate;
+      delete item.logicalParentUid;
+      delete item.logicalSourceItemUid;
+      delete item.hasFileModeDraft;
+
+      const draft = cloneDeep(restoredSnapshot);
+      Object.assign(draft, targetIdentity);
+      draft.rawIsTransientBootstrap = true;
+      delete draft.draft;
+      each(item.examples, (example) => (example.itemUid = item.uid));
+      each(draft.examples, (example) => (example.itemUid = item.uid));
+      item.draft = draft;
+    },
     collectionAddFileEvent: (state, action) => {
       const file = action.payload.file;
       const isCollectionRoot = file.meta.collectionRoot ? true : false;
@@ -2928,7 +3018,7 @@ export const collectionsSlice = createSlice({
         const tempDirectory = state.tempDirectories?.[file.meta.collectionUid];
         const isTransientFile = tempDirectory && file.meta.pathname.startsWith(tempDirectory);
 
-        const subDirectories = getSubdirectoriesFromRoot(collection.pathname, dirname);
+        const subDirectories = isTransientFile ? [] : getSubdirectoriesFromRoot(collection.pathname, dirname);
         let currentPath = collection.pathname;
         let currentSubItems = collection.items;
         for (const directoryName of subDirectories) {
@@ -3585,6 +3675,7 @@ export const collectionsSlice = createSlice({
             item.draft = cloneDeep(item);
           }
           item.draft.raw = action.payload.content;
+          delete item.draft.rawIsTransientBootstrap;
         }
       }
     },
@@ -3949,6 +4040,9 @@ export const collectionsSlice = createSlice({
     addTransientDirectory: (state, action) => {
       state.tempDirectories[action.payload.collectionUid] = action.payload.pathname;
     },
+    removeTransientDirectory: (state, action) => {
+      if (state.tempDirectories) delete state.tempDirectories[action.payload.collectionUid];
+    },
     addSaveTransientRequestModal: (state, action) => {
       const { item, collection, closeAfterSave = false } = action.payload;
       // Avoid duplicates - check if this item is already in the array
@@ -4136,6 +4230,8 @@ export const {
   scriptUpdateCollectionVars,
   setScriptCollVarBaseline,
   _clearScriptCollectionBaselines,
+  restoreDuplicatedRequest,
+  restoreTransientRequest,
   updateCollectionAuthMode,
   updateCollectionAuth,
   updateCollectionRequestScript,
@@ -4230,6 +4326,7 @@ export const {
   cancelMockResponseEditorEdit,
   removeMockResponseEditor,
   addTransientDirectory,
+  removeTransientDirectory,
   addSaveTransientRequestModal,
   removeSaveTransientRequestModal,
   clearAllSaveTransientRequestModals

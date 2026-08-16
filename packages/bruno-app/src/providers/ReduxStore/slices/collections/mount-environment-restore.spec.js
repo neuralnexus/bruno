@@ -158,4 +158,52 @@ describe('mountCollection skipTabRestore behavior', () => {
       WORKSPACE_PATH
     );
   });
+
+  it('shares an in-flight mount and does not replace its transient directory', async () => {
+    const store = configureStore({
+      reducer: {
+        app: (state = { preferences: { cache: { file: { enabled: false } } } }) => state,
+        collections: collectionsReducer
+      },
+      preloadedState: {
+        app: { preferences: { cache: { file: { enabled: false } } } },
+        collections: {
+          collectionSortOrder: 'default',
+          collections: [{
+            uid: 'col-yamlbased',
+            pathname: COLLECTION_PATH,
+            mountStatus: 'unmounted',
+            environments: [],
+            items: []
+          }],
+          tempDirectories: {}
+        }
+      }
+    });
+    let resolveMount;
+    window.ipcRenderer = {
+      invoke: jest.fn((channel) => {
+        if (channel === 'renderer:mount-collection') {
+          return new Promise((resolve) => {
+            resolveMount = resolve;
+          });
+        }
+        return Promise.resolve(null);
+      })
+    };
+    const args = {
+      collectionUid: 'col-yamlbased',
+      collectionPathname: COLLECTION_PATH,
+      brunoConfig: {},
+      skipTabRestore: true
+    };
+
+    const firstMount = store.dispatch(mountCollection(args));
+    const secondMount = store.dispatch(mountCollection(args));
+    resolveMount(TRANSIENT_DIR);
+
+    await Promise.all([firstMount, secondMount]);
+    expect(window.ipcRenderer.invoke.mock.calls.filter(([channel]) => channel === 'renderer:mount-collection')).toHaveLength(1);
+    expect(store.getState().collections.tempDirectories['col-yamlbased']).toBe(TRANSIENT_DIR);
+  });
 });

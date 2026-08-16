@@ -98,7 +98,6 @@ const parseItem = (ymlString: string): BrunoItem => {
         throw new Error(`Unsupported item type: ${itemType}`);
     }
   } catch (error) {
-    console.error('Error parsing item:', error);
     throw error;
   }
 };

@@ -1855,6 +1855,18 @@ const closeAllTabs = async (page: Page) => {
   });
 };
 
+const duplicateRequestTab = async (page: Page, requestName: string) => {
+  await test.step(`Duplicate request tab "${requestName}"`, async () => {
+    const { tabs } = buildCommonLocators(page);
+    const initialTabCount = await tabs.allRequestTabs().count();
+    await tabs.requestTabLabelByName(requestName).click({ button: 'right', position: { x: 5, y: 5 } });
+    const duplicateTabMenuItem = tabs.contextMenuItem('duplicate-tab');
+    await duplicateTabMenuItem.waitFor({ state: 'visible' });
+    await duplicateTabMenuItem.click();
+    await tabs.allRequestTabs().nth(initialTabCount).waitFor({ state: 'visible' });
+  });
+};
+
 // Switch to an already-open request tab by its label (e.g. transient tabs are "Untitled N").
 const switchToOpenTab = async (page: Page, label: string) => {
   await test.step(`Switch to tab "${label}"`, async () => {
@@ -2779,6 +2791,7 @@ export {
   generateGrpcSampleMessage,
   selectGrpcMethod,
   closeAllTabs,
+  duplicateRequestTab,
   switchToOpenTab,
   createWorkspace,
   switchWorkspace,

@@ -107,6 +107,19 @@ export const findItemInCollectionByItemUid = (collection, itemUid) => {
 
 export const findParentItemInCollectionByPathname = (collection, pathname) => {
   let flattenedItems = flattenItems(collection.items);
+  const item = findItemByPathname(flattenedItems, pathname);
+
+  if (item && Object.prototype.hasOwnProperty.call(item, 'logicalParentUid')) {
+    const logicalSource = findItem(flattenedItems, item.logicalSourceItemUid);
+    if (logicalSource) {
+      return find(flattenedItems, (candidate) => {
+        return candidate.items && find(candidate.items, (child) => child.uid === logicalSource.uid);
+      }) || null;
+    }
+
+    if (!item.logicalParentUid) return null;
+    return findItem(flattenedItems, item.logicalParentUid) || null;
+  }
 
   return find(flattenedItems, (item) => {
     return item.items && find(item.items, (i) => i.pathname === pathname);
@@ -124,6 +137,19 @@ export const findItemInCollection = (collection, itemUid) => {
 
 export const findParentItemInCollection = (collection, itemUid) => {
   let flattenedItems = flattenItems(collection.items);
+  const item = findItem(flattenedItems, itemUid);
+
+  if (item && Object.prototype.hasOwnProperty.call(item, 'logicalParentUid')) {
+    const logicalSource = findItem(flattenedItems, item.logicalSourceItemUid);
+    if (logicalSource) {
+      return find(flattenedItems, (candidate) => {
+        return candidate.items && find(candidate.items, (child) => child.uid === logicalSource.uid);
+      }) || null;
+    }
+
+    if (!item.logicalParentUid) return null;
+    return findItem(flattenedItems, item.logicalParentUid) || null;
+  }
 
   return find(flattenedItems, (item) => {
     return item.items && find(item.items, (i) => i.uid === itemUid);
@@ -923,7 +949,7 @@ export const isItemAFolder = (item) => {
  * @returns {{ folderCount: number, requestCount: number }}
  */
 export const getCollectionItemCounts = (items = []) => {
-  const flattened = flattenItems(items);
+  const flattened = flattenItems(items).filter((item) => !item.isTransient);
   return {
     folderCount: flattened.filter(isItemAFolder).length,
     requestCount: flattened.filter(isItemARequest).length
@@ -1077,11 +1103,27 @@ export const refreshUidsInItem = (item) => {
 
   each(get(item, 'request.headers'), (header) => (header.uid = uuid()));
   each(get(item, 'request.params'), (param) => (param.uid = uuid()));
+  each(get(item, 'request.vars.req'), (variable) => (variable.uid = uuid()));
+  each(get(item, 'request.vars.res'), (variable) => (variable.uid = uuid()));
   each(get(item, 'request.body.multipartForm'), (param) => (param.uid = uuid()));
   each(get(item, 'request.body.formUrlEncoded'), (param) => (param.uid = uuid()));
   each(get(item, 'request.body.file'), (param) => (param.uid = uuid()));
   each(get(item, 'request.body.ws'), (msg) => (msg.uid = uuid()));
   each(get(item, 'request.assertions'), (assertion) => (assertion.uid = uuid()));
+  each(get(item, 'examples'), (example) => {
+    example.uid = uuid();
+    example.itemUid = item.uid;
+    each(get(example, 'request.headers'), (header) => (header.uid = uuid()));
+    each(get(example, 'request.params'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.vars.req'), (variable) => (variable.uid = uuid()));
+    each(get(example, 'request.vars.res'), (variable) => (variable.uid = uuid()));
+    each(get(example, 'request.body.multipartForm'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.body.formUrlEncoded'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.body.file'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.body.ws'), (msg) => (msg.uid = uuid()));
+    each(get(example, 'request.assertions'), (assertion) => (assertion.uid = uuid()));
+    each(get(example, 'response.headers'), (header) => (header.uid = uuid()));
+  });
 
   return item;
 };
@@ -1093,6 +1135,11 @@ export const deleteUidsInItem = (item) => {
   const bodyFormUrlEncoded = get(item, 'request.body.formUrlEncoded', []);
   const bodyMultipartForm = get(item, 'request.body.multipartForm', []);
   const file = get(item, 'request.body.file', []);
+  const requestVars = [
+    ...get(item, 'request.vars.req', []),
+    ...get(item, 'request.vars.res', [])
+  ];
+  const websocketMessages = get(item, 'request.body.ws', []);
   const assertions = get(item, 'request.assertions', []);
 
   params.forEach((param) => delete param.uid);
@@ -1100,7 +1147,25 @@ export const deleteUidsInItem = (item) => {
   bodyFormUrlEncoded.forEach((param) => delete param.uid);
   bodyMultipartForm.forEach((param) => delete param.uid);
   file.forEach((param) => delete param.uid);
+  requestVars.forEach((variable) => delete variable.uid);
+  websocketMessages.forEach((message) => delete message.uid);
   assertions.forEach((assertion) => delete assertion.uid);
+  get(item, 'examples', []).forEach((example) => {
+    delete example.uid;
+    delete example.itemUid;
+    [
+      ...get(example, 'request.headers', []),
+      ...get(example, 'request.params', []),
+      ...get(example, 'request.vars.req', []),
+      ...get(example, 'request.vars.res', []),
+      ...get(example, 'request.body.multipartForm', []),
+      ...get(example, 'request.body.formUrlEncoded', []),
+      ...get(example, 'request.body.file', []),
+      ...get(example, 'request.body.ws', []),
+      ...get(example, 'request.assertions', []),
+      ...get(example, 'response.headers', [])
+    ].forEach((entry) => delete entry.uid);
+  });
 
   return item;
 };
@@ -1140,7 +1205,15 @@ export const areItemsTheSameExceptSeqUpdate = (_item1, _item2) => {
  * but excludes examples from the comparison to determine if the save dot should be shown
  */
 export const hasRequestChanges = (item) => {
-  if (!item || !item.draft) {
+  if (!item) {
+    return false;
+  }
+
+  if (item.isTransientDuplicate) {
+    return true;
+  }
+
+  if (!item.draft) {
     return false;
   }
 
@@ -1155,6 +1228,24 @@ export const hasRequestChanges = (item) => {
   delete draftItem.draft;
 
   return !isEqual(originalItem, draftItem);
+};
+
+export const hasStructuredRequestChanges = (item) => {
+  if (!item?.draft) return false;
+
+  try {
+    const original = cloneDeep(item);
+    const draft = cloneDeep(item.draft);
+    delete original.draft;
+    delete draft.draft;
+    const originalItem = transformRequestToSaveToFilesystem(original);
+    const draftItem = transformRequestToSaveToFilesystem(draft);
+    deleteUidsInItem(originalItem);
+    deleteUidsInItem(draftItem);
+    return !isEqual(originalItem, draftItem);
+  } catch {
+    return true;
+  }
 };
 
 /**
@@ -1508,7 +1599,7 @@ export const getFormattedCollectionOauth2Credentials = ({ oauth2Credentials = []
 // item sequence utils - START
 
 export const resetSequencesInFolder = (folderItems) => {
-  const items = folderItems;
+  const items = folderItems.filter((item) => !item.isTransient);
   const sortedItems = sortByNameThenSequence(items);
   return sortedItems.map((item, index) => {
     item.seq = index + 1;
@@ -1640,6 +1731,7 @@ export const getUniqueTagsFromItems = (items = []) => {
   const allTags = new Set();
   const getTags = (items) => {
     items.forEach((item) => {
+      if (item.isTransient) return;
       if (isItemARequest(item)) {
         const tags = item.draft ? get(item, 'draft.tags', []) : get(item, 'tags', []);
         tags.forEach((tag) => allTags.add(tag));

@@ -3,6 +3,7 @@ const fs = require('fs');
 const fsExtra = require('fs-extra');
 const os = require('os');
 const path = require('path');
+const { randomUUID } = require('node:crypto');
 const archiver = require('archiver');
 const extractZip = require('extract-zip');
 const AdmZip = require('adm-zip');
@@ -18,10 +19,12 @@ const {
   stringifyFolder,
   stringifyEnvironment,
   parseEnvironment,
-  DEFAULT_COLLECTION_FORMAT
+  DEFAULT_COLLECTION_FORMAT,
+  patchRequestMetadata
 } = require('@usebruno/filestore');
 const { dotenvToJson } = require('@usebruno/lang');
-const { utils } = require('@usebruno/common');
+const { utils, DEFAULT_HTTP_ITEM_SETTINGS } = require('@usebruno/common');
+const { itemSchema } = require('@usebruno/schema');
 const brunoConverters = require('@usebruno/converters');
 const { postmanToBruno } = brunoConverters;
 const { cookiesStore } = require('../store/cookies');
@@ -50,7 +53,6 @@ const {
   copyPath,
   removePath,
   moveCollectionDirectory,
-  getPaths,
   generateUniqueName,
   isDotEnvFile,
   isValidDotEnvFilename,
@@ -60,11 +62,23 @@ const {
   scanForBrunoFiles,
   withFileLock
 } = require('../utils/filesystem');
-const { getCollectionConfigFile, openCollection, openCollectionsByPathname, registerScratchCollectionPath } = require('../app/collections');
+const {
+  getCollectionConfigFile,
+  openCollection,
+  openCollectionsByPathname,
+  registerScratchCollectionPath,
+  unregisterScratchCollectionPath,
+  isScratchCollectionPath
+} = require('../app/collections');
 const { generateUidBasedOnHash, stringifyJson, safeStringifyJSON, safeParseJSON } = require('../utils/common');
 const { isValidNpmPackageName, runNpmInstall } = require('../utils/install-packages');
 const { waitForShellEnv } = require('../store/shell-env-state');
-const { moveRequestUid, deleteRequestUid, syncExampleUidsCache } = require('../cache/requestUids');
+const {
+  moveRequestUid,
+  moveRequestUidsUnderPath,
+  deleteRequestUidsUnderPath,
+  syncExampleUidsCache
+} = require('../cache/requestUids');
 const { deleteCookiesForDomain, getDomainsWithCookies, addCookieForDomain, modifyCookieForDomain, parseCookieString, createCookieString, deleteCookie } = require('../utils/cookies');
 const EnvironmentSecretsStore = require('../store/env-secrets');
 const CollectionSecurityStore = require('../store/collection-security');
@@ -96,6 +110,166 @@ const collectionSecurityStore = new CollectionSecurityStore();
 const MAX_COLLECTION_SIZE_IN_MB = 20;
 const MAX_SINGLE_FILE_SIZE_IN_COLLECTION_IN_MB = 5;
 const MAX_COLLECTION_FILES_COUNT = 2000;
+const MAX_TRANSIENT_REQUEST_BYTES = 50 * 1024 * 1024;
+const MAX_TRANSIENT_BOOTSTRAP_PAYLOAD_BYTES = 1024 * 1024;
+const MAX_TRACKED_TRANSIENT_ITEMS = 1000;
+const REQUEST_ITEM_TYPES = new Set(['http-request', 'graphql-request', 'grpc-request', 'ws-request']);
+const TRANSIENT_ITEM_TYPES = new Set([...REQUEST_ITEM_TYPES, 'app']);
+const transientRequestPaths = new Map();
+let transientRequestReservations = 0;
+
+// Transient files only wake the collection watcher. Keep request data in Redux so
+// renderer-supplied credentials can never be written to the scratch directory.
+const createTransientRequestBootstrap = ({ uid, type, name, filename, seq }) => {
+  if (type === 'app') {
+    return { uid, type, name, filename, seq, tags: [], settings: {}, app: { code: '' } };
+  }
+
+  const url = type === 'ws-request'
+    ? 'ws://example.invalid'
+    : type === 'grpc-request'
+      ? 'grpc://example.invalid'
+      : 'https://example.invalid';
+  const item = {
+    uid,
+    type,
+    name,
+    filename,
+    seq,
+    tags: [],
+    examples: [],
+    request: {
+      url,
+      headers: [],
+      auth: { mode: 'inherit' },
+      vars: { req: [], res: [] },
+      script: { req: null, res: null },
+      assertions: [],
+      tests: null,
+      docs: null
+    }
+  };
+
+  if (type === 'grpc-request') {
+    item.request.method = '';
+    item.request.methodType = '';
+    item.request.protoPath = null;
+    item.request.body = { mode: 'grpc', grpc: [{ name: 'message 1', content: '{}' }] };
+    item.settings = {};
+    return item;
+  }
+
+  if (type === 'ws-request') {
+    item.request.body = {
+      mode: 'ws',
+      ws: [{ uid: randomUUID(), name: 'message 1', type: 'json', content: '' }]
+    };
+    item.settings = { timeout: 0, keepAliveInterval: 0 };
+    return item;
+  }
+
+  item.request.method = type === 'graphql-request' ? 'POST' : 'GET';
+  item.request.params = [];
+  item.request.body = type === 'graphql-request'
+    ? { mode: 'graphql', graphql: { query: '', variables: '' } }
+    : {
+        mode: 'none',
+        json: null,
+        text: null,
+        xml: null,
+        sparql: null,
+        multipartForm: [],
+        formUrlEncoded: [],
+        file: []
+      };
+  item.settings = _.cloneDeep(DEFAULT_HTTP_ITEM_SETTINGS);
+  return item;
+};
+
+const normalizeParsedRequestForSchema = (request) => {
+  const normalized = _.cloneDeep(request);
+  const validationUid = '000000000000000000000';
+  const ensureUid = (item) => {
+    if (item && (typeof item.uid !== 'string' || !/^[a-zA-Z0-9]{21}$/.test(item.uid))) {
+      item.uid = validationUid;
+    }
+  };
+
+  ensureUid(normalized);
+  [
+    'request.params',
+    'request.headers',
+    'request.vars.req',
+    'request.vars.res',
+    'request.assertions',
+    'request.body.formUrlEncoded',
+    'request.body.multipartForm',
+    'request.body.file',
+    'request.body.ws'
+  ].forEach((itemPath) => _.get(normalized, itemPath, []).forEach(ensureUid));
+  _.get(normalized, 'examples', []).forEach((example) => {
+    ensureUid(example);
+    example.itemUid = normalized.uid;
+    [
+      'request.params',
+      'request.headers',
+      'response.headers',
+      'request.body.formUrlEncoded',
+      'request.body.multipartForm',
+      'request.body.file'
+    ].forEach((itemPath) => _.get(example, itemPath, []).forEach(ensureUid));
+  });
+  if (normalized?.request && normalized.request.url === undefined) {
+    normalized.request.url = '';
+  }
+  if (normalized?.type === 'app') {
+    delete normalized.request;
+    normalized.settings = normalized.settings || {};
+    normalized.app = { code: normalized.app?.code ?? '' };
+  }
+  if (normalized?.type === 'ws-request') {
+    delete normalized.request?.method;
+    delete normalized.request?.params;
+  }
+  return normalized;
+};
+
+const getTransientRequestPathKey = (filePath) => {
+  let normalizedPath;
+  try {
+    normalizedPath = fs.realpathSync.native(filePath);
+  } catch {
+    normalizedPath = path.resolve(filePath);
+  }
+  return process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
+};
+
+const getTransientRequestLexicalKey = (filePath) => {
+  const normalizedPath = path.resolve(filePath);
+  return process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
+};
+
+const findTrackedTransientRequest = (filePath) => {
+  const canonicalKey = getTransientRequestPathKey(filePath);
+  const canonicalMatch = transientRequestPaths.get(canonicalKey);
+  if (canonicalMatch) return { key: canonicalKey, request: canonicalMatch };
+
+  const lexicalKey = getTransientRequestLexicalKey(filePath);
+  for (const [key, request] of transientRequestPaths.entries()) {
+    if (request.lexicalPath === lexicalKey) return { key, request };
+  }
+  return null;
+};
+
+const forgetTrackedTransientRoot = (transientRoot) => {
+  if (!transientRoot) return;
+  const normalizedRoot = path.normalize(transientRoot);
+  for (const [key, request] of transientRequestPaths.entries()) {
+    if (path.relative(request.lexicalRoot, normalizedRoot) === '') {
+      transientRequestPaths.delete(key);
+    }
+  }
+};
 
 // Get the base directory for transient request files (stored in app data directory)
 const getTransientDirectoryBase = () => {
@@ -112,11 +286,74 @@ const getTransientScratchPrefix = () => {
   return path.join(getTransientDirectoryBase(), 'bruno-scratch-');
 };
 
+const isPathInside = (rootPath, candidatePath) => {
+  const relativePath = path.relative(rootPath, candidatePath);
+  return relativePath === ''
+    || (!relativePath.startsWith(`..${path.sep}`) && relativePath !== '..' && !path.isAbsolute(relativePath));
+};
+
 // Check if a path is within the transient directory
 const isTransientPath = (filePath) => {
-  const normalizedFilePath = path.normalize(filePath);
   const transientBase = getTransientDirectoryBase();
-  return normalizedFilePath.startsWith(transientBase + path.sep) || normalizedFilePath === transientBase;
+  try {
+    const realTransientBase = fs.realpathSync.native(transientBase);
+    const realCandidate = fs.existsSync(filePath)
+      ? fs.realpathSync.native(filePath)
+      : path.join(fs.realpathSync.native(path.dirname(filePath)), path.basename(filePath));
+    return isPathInside(realTransientBase, realCandidate);
+  } catch {
+    const normalizeForComparison = (candidate) => {
+      const normalized = path.resolve(candidate);
+      return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    };
+    const normalizedFilePath = normalizeForComparison(filePath);
+    const normalizedTransientBase = normalizeForComparison(transientBase);
+    return normalizedFilePath.startsWith(normalizedTransientBase + path.sep)
+      || normalizedFilePath === normalizedTransientBase;
+  }
+};
+
+const unlinkFileWithRetry = async (filePath, { retries = 3, retryDelay = 50 } = {}) => {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      await fs.promises.unlink(filePath);
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      if (!['EBUSY', 'EPERM'].includes(error.code) || attempt === retries) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retryDelay * (attempt + 1)));
+    }
+  }
+  return false;
+};
+
+const pathEntryExists = (filePath) => {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+};
+
+const writeNewFile = async (filePath, content) => {
+  let fileHandle;
+  try {
+    fileHandle = await fs.promises.open(filePath, 'wx');
+    await fileHandle.writeFile(content, { encoding: 'utf8' });
+    await fileHandle.close();
+  } catch (error) {
+    if (fileHandle) {
+      await fileHandle.close().catch(() => {});
+      try {
+        await unlinkFileWithRetry(filePath);
+      } catch (cleanupError) {
+        throw new Error(`Failed to clean up incomplete file ${filePath}: ${cleanupError.message}`, { cause: error });
+      }
+    }
+    throw error;
+  }
 };
 
 const envHasSecrets = (environment = {}) => {
@@ -173,6 +410,48 @@ const validatePathIsInsideCollection = (filePath) => {
   if (!collectionPath) {
     throw new Error(`Path: ${filePath} should be inside a collection`);
   }
+};
+
+const writeAuthorizedExistingFile = async (filePath, content) => {
+  const collectionPath = findCollectionPathByItemPath(filePath);
+  if (!collectionPath) throw new Error(`Path: ${filePath} should be inside a collection`);
+
+  const realCollectionPath = fs.realpathSync.native(collectionPath);
+  const realFilePath = fs.realpathSync.native(filePath);
+  if (!isPathInside(realCollectionPath, realFilePath)) {
+    throw new Error('File resolves outside its collection');
+  }
+
+  const identity = await fs.promises.lstat(realFilePath);
+  if (identity.isSymbolicLink() || !identity.isFile()) {
+    throw new Error('Target must be a regular file');
+  }
+  const fileHandle = await fs.promises.open(realFilePath, 'r+');
+  try {
+    const openedIdentity = await fileHandle.stat();
+    if (openedIdentity.dev !== identity.dev || openedIdentity.ino !== identity.ino) {
+      throw new Error('Target changed before it could be written');
+    }
+    await fileHandle.truncate(0);
+    await fileHandle.writeFile(content, { encoding: 'utf8' });
+  } finally {
+    await fileHandle.close();
+  }
+};
+
+const getTransientRootPath = (candidatePath) => {
+  if (!isTransientPath(candidatePath)) return null;
+  const relativePath = path.relative(getTransientDirectoryBase(), path.normalize(candidatePath));
+  const rootName = relativePath.split(path.sep)[0];
+  return rootName ? path.join(getTransientDirectoryBase(), rootName) : null;
+};
+
+const isRegisteredTransientRoot = (transientRoot) => {
+  if (!transientRoot) return false;
+  if (isScratchCollectionPath(transientRoot)) return true;
+  return Object.values(collectionWatcher.tempDirectoryMap || {}).some(
+    (registeredPath) => path.relative(path.normalize(registeredPath), path.normalize(transientRoot)) === ''
+  );
 };
 
 const resolveEnvironmentFilePath = (collectionPathname, environmentName, format) => {
@@ -382,11 +661,7 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
 
       // remap request uids so request identity survives the move
       try {
-        const movedRequestFiles = searchForRequestFiles(newPath);
-        for (const newFilePath of movedRequestFiles) {
-          const oldFilePath = newFilePath.replace(newPath, collectionPath);
-          moveRequestUid(oldFilePath, newFilePath);
-        }
+        moveRequestUidsUnderPath(collectionPath, newPath);
       } catch (error) {
         console.error('Error remapping request uids after move:', error);
       }
@@ -404,11 +679,7 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
         console.error('Failed to register collection in workspace.yml:', error);
         try {
           await moveCollectionDirectory(newPath, collectionPath);
-          const restoredRequestFiles = searchForRequestFiles(collectionPath);
-          for (const restoredFilePath of restoredRequestFiles) {
-            const movedFilePath = restoredFilePath.replace(collectionPath, newPath);
-            moveRequestUid(movedFilePath, restoredFilePath);
-          }
+          moveRequestUidsUnderPath(newPath, collectionPath);
         } catch (rollbackError) {
           console.error('Failed to roll back collection move:', rollbackError);
         }
@@ -496,10 +767,19 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
     try {
       const { name: folderName, root: folderRoot = {}, folderPathname, collectionPathname } = folder;
 
+      if (isTransientPath(folderPathname)) {
+        throw new Error('Transient folder roots cannot be persisted');
+      }
       validatePathIsInsideCollection(folderPathname);
 
       const format = getCollectionFormat(collectionPathname);
-      const folderFilePath = path.join(folderPathname, `folder.${format}`);
+      const collectionPath = findCollectionPathByItemPath(folderPathname);
+      const realFolderPath = fs.realpathSync.native(folderPathname);
+      if (!collectionPath || !isPathInside(fs.realpathSync.native(collectionPath), realFolderPath)) {
+        throw new Error('Folder root resolves outside its collection');
+      }
+      const logicalFolderFilePath = path.join(folderPathname, `folder.${format}`);
+      const folderFilePath = path.join(realFolderPath, `folder.${format}`);
 
       if (!folderRoot.meta) {
         folderRoot.meta = {
@@ -508,7 +788,11 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       }
 
       const content = await stringifyFolder(folderRoot, { format });
-      await writeFile(folderFilePath, content);
+      if (pathEntryExists(folderFilePath)) {
+        await writeAuthorizedExistingFile(logicalFolderFilePath, content);
+      } else {
+        await writeNewFile(folderFilePath, content);
+      }
     } catch (error) {
       return Promise.reject(error);
     }
@@ -517,16 +801,25 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
   // save collection root
   ipcMain.handle('renderer:save-collection-root', async (event, collectionPathname, collectionRoot, brunoConfig) => {
     try {
+      if (isTransientPath(collectionPathname)) {
+        throw new Error('Transient collection roots cannot be persisted');
+      }
       validatePathIsInsideCollection(collectionPathname);
 
       const format = getCollectionFormat(collectionPathname);
       const filename = format === 'yml' ? 'opencollection.yml' : 'collection.bru';
       const content = await stringifyCollection(collectionRoot, brunoConfig, { format });
 
-      const filePath = path.join(collectionPathname, filename);
+      const realCollectionPathname = fs.realpathSync.native(collectionPathname);
+      const logicalFilePath = path.join(collectionPathname, filename);
+      const filePath = path.join(realCollectionPathname, filename);
       const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null;
       if (content === existing) return; // skip write if content unchanged
-      await writeFile(filePath, content);
+      if (pathEntryExists(filePath)) {
+        await writeAuthorizedExistingFile(logicalFilePath, content);
+      } else {
+        await writeNewFile(filePath, content);
+      }
     } catch (error) {
       console.error('Error in save-collection-root:', error);
       return Promise.reject(error);
@@ -535,28 +828,87 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
 
   // new request
   ipcMain.handle('renderer:new-request', async (event, pathname, request) => {
+    let reservedTransientSlot = false;
     try {
-      if (fs.existsSync(pathname)) {
-        throw new Error(`path: ${pathname} already exists`);
-      }
-
       const collectionPath = findCollectionPathByItemPath(pathname);
       if (!collectionPath) {
         throw new Error('Collection not found for the given pathname');
       }
       const format = getCollectionFormat(collectionPath);
+      const isTransientRequest = isTransientPath(pathname);
+      const requestItem = _.omit(request, ['isTransient']);
+      if (isTransientRequest) {
+        let serializedRequest;
+        try {
+          serializedRequest = JSON.stringify(requestItem);
+        } catch {
+          throw new Error('Invalid transient request');
+        }
+        if (Buffer.byteLength(serializedRequest, 'utf8') > MAX_TRANSIENT_BOOTSTRAP_PAYLOAD_BYTES) {
+          throw new Error('Transient request bootstrap exceeds the 1 MB limit');
+        }
+        if (transientRequestPaths.size + transientRequestReservations >= MAX_TRACKED_TRANSIENT_ITEMS) {
+          throw new Error('Too many transient items are open');
+        }
+        transientRequestReservations += 1;
+        reservedTransientSlot = true;
+        await itemSchema.validate(requestItem);
+        if (!TRANSIENT_ITEM_TYPES.has(requestItem.type)) {
+          throw new Error('Unsupported transient item type');
+        }
+      }
+      const requestToPersist = isTransientRequest
+        ? createTransientRequestBootstrap(requestItem)
+        : requestItem;
 
       // For the actual filename part, we want to be strict
-      const baseFilename = request?.filename?.replace(`.${format}`, '');
+      const baseFilename = requestItem?.filename?.replace(`.${format}`, '');
       if (!validateName(baseFilename)) {
-        throw new Error(`${request.filename} is not a valid filename`);
+        throw new Error(`${requestItem.filename} is not a valid filename`);
+      }
+      if (!hasRequestExtension(pathname, format)) {
+        throw new Error(`Request path must use the .${format} extension`);
       }
       validatePathIsInsideCollection(pathname);
 
-      const content = await stringifyRequestViaWorker(request, { format });
-      await writeFile(pathname, content);
+      const authorizationRoot = isTransientRequest ? getTransientRootPath(pathname) : collectionPath;
+      if (!authorizationRoot || (isTransientRequest && !isRegisteredTransientRoot(authorizationRoot))) {
+        throw new Error('Request target is not in registered storage');
+      }
+      const realAuthorizationRoot = fs.realpathSync.native(authorizationRoot);
+      const realTargetDirname = fs.realpathSync.native(path.dirname(pathname));
+      if (!isPathInside(realAuthorizationRoot, realTargetDirname)) {
+        throw new Error('Request target resolves outside its collection');
+      }
+      const targetPathname = path.join(realTargetDirname, path.basename(pathname));
+      if (pathEntryExists(targetPathname)) {
+        throw new Error(`path: ${pathname} already exists`);
+      }
+
+      const content = await stringifyRequestViaWorker(requestToPersist, { format });
+      if (isTransientRequest && Buffer.byteLength(content, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Transient request exceeds the 50 MB limit');
+      }
+      const currentRealAuthorizationRoot = fs.realpathSync.native(authorizationRoot);
+      const currentRealTargetDirname = fs.realpathSync.native(path.dirname(pathname));
+      if (path.relative(realAuthorizationRoot, currentRealAuthorizationRoot) !== ''
+        || path.relative(realTargetDirname, currentRealTargetDirname) !== ''
+        || !isPathInside(currentRealAuthorizationRoot, currentRealTargetDirname)) {
+        throw new Error('Request target changed while the item was being prepared');
+      }
+      const currentTargetPathname = path.join(currentRealTargetDirname, path.basename(pathname));
+      await writeNewFile(currentTargetPathname, content);
+      if (isTransientRequest) {
+        transientRequestPaths.set(getTransientRequestPathKey(currentTargetPathname), {
+          lexicalPath: getTransientRequestLexicalKey(pathname),
+          lexicalRoot: path.normalize(authorizationRoot),
+          realRoot: realAuthorizationRoot
+        });
+      }
     } catch (error) {
       return Promise.reject(error);
+    } finally {
+      if (reservedTransientSlot) transientRequestReservations -= 1;
     }
   });
 
@@ -567,26 +919,118 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
         throw new Error(`path: ${pathname} does not exist`);
       }
 
+      if (isTransientPath(pathname)) {
+        throw new Error('Transient requests must be saved with Save As');
+      }
+
       validatePathIsInsideCollection(pathname);
 
+      const content = await stringifyRequestViaWorker(request, { format });
+      await writeAuthorizedExistingFile(pathname, content);
       // Sync example UIDs cache to maintain consistency when examples are added/deleted/reordered
       syncExampleUidsCache(pathname, request.examples);
-
-      const content = await stringifyRequestViaWorker(request, { format });
-      await writeFile(pathname, content);
     } catch (error) {
       return Promise.reject(error);
     }
   });
 
-  ipcMain.handle('renderer:save-transient-request', async (event, { sourcePathname, targetDirname, targetFilename, request, format, sourceFormat }) => {
+  ipcMain.handle('renderer:save-transient-request', async (event, payload) => {
     try {
+      const { sourcePathname, targetDirname, targetFilename, request, sourceFormat, rawContent } = payload || {};
+      if (typeof sourcePathname !== 'string'
+        || typeof targetDirname !== 'string'
+        || (targetFilename !== undefined && targetFilename !== null && typeof targetFilename !== 'string')
+        || (sourceFormat !== undefined && sourceFormat !== null && typeof sourceFormat !== 'string')
+        || (rawContent !== undefined && rawContent !== null && typeof rawContent !== 'string')
+        || !request
+        || typeof request !== 'object'
+        || Array.isArray(request)) {
+        throw new Error('Invalid transient save request');
+      }
+      let serializedRequest;
+      try {
+        serializedRequest = JSON.stringify(request);
+      } catch {
+        throw new Error('Invalid transient save request');
+      }
+      if (Buffer.byteLength(serializedRequest, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Transient request data exceeds the 50 MB limit');
+      }
+      await itemSchema.validate(request);
+      if (!TRANSIENT_ITEM_TYPES.has(request.type)) {
+        throw new Error('Unsupported transient item type');
+      }
+
       if (!fs.existsSync(sourcePathname)) {
         throw new Error(`Source path: ${sourcePathname} does not exist`);
+      }
+      const sourceTransientRoot = getTransientRootPath(sourcePathname);
+      const trackedSourceEntry = findTrackedTransientRequest(sourcePathname);
+      const trackedSource = trackedSourceEntry?.request;
+      if (!sourceTransientRoot
+        || !isRegisteredTransientRoot(sourceTransientRoot)
+        || !findCollectionPathByItemPath(sourcePathname)
+        || !trackedSource
+        || path.relative(trackedSource.lexicalRoot, sourceTransientRoot) !== '') {
+        throw new Error('Source request must be inside Bruno transient storage');
+      }
+      if (typeof rawContent === 'string' && Buffer.byteLength(rawContent, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Transient request content exceeds the 50 MB limit');
+      }
+
+      const realTransientRoot = fs.realpathSync(sourceTransientRoot);
+      const realTransientBase = fs.realpathSync(getTransientDirectoryBase());
+      const realSourcePathname = fs.realpathSync(sourcePathname);
+      if (!isPathInside(realTransientBase, realTransientRoot)
+        || path.relative(trackedSource.realRoot, realTransientRoot) !== ''
+        || !isPathInside(realTransientRoot, realSourcePathname)) {
+        throw new Error('Source request resolves outside Bruno transient storage');
+      }
+
+      const actualSourceFormat = sourceFormat || 'yml';
+      if (!['bru', 'yml'].includes(actualSourceFormat)) {
+        throw new Error(`Unsupported source format: ${actualSourceFormat}`);
+      }
+      if (!hasRequestExtension(sourcePathname, actualSourceFormat)) {
+        throw new Error(`Source path is not a ${actualSourceFormat} request file`);
+      }
+      const sourceIdentity = await fs.promises.lstat(realSourcePathname);
+      if (sourceIdentity.isSymbolicLink() || !sourceIdentity.isFile()) {
+        throw new Error('Transient source must be a regular file');
+      }
+      const sourceFile = await fs.promises.open(realSourcePathname, 'r');
+      let sourceContent;
+      try {
+        const sourceStats = await sourceFile.stat();
+        if (!sourceStats.isFile()
+          || sourceStats.dev !== sourceIdentity.dev
+          || sourceStats.ino !== sourceIdentity.ino
+          || sourceStats.size > MAX_TRANSIENT_REQUEST_BYTES) {
+          throw new Error('Transient source changed or exceeds the 50 MB limit');
+        }
+        sourceContent = await sourceFile.readFile({ encoding: 'utf8' });
+      } finally {
+        await sourceFile.close();
+      }
+      if (Buffer.byteLength(sourceContent, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Transient source request exceeds the 50 MB limit');
+      }
+      let parsedSourceRequest;
+      try {
+        parsedSourceRequest = await parseRequestViaWorker(sourceContent, { format: actualSourceFormat });
+        await itemSchema.validate(normalizeParsedRequestForSchema(parsedSourceRequest));
+      } catch {
+        throw new Error('Transient source contains invalid request content');
+      }
+      if (!TRANSIENT_ITEM_TYPES.has(parsedSourceRequest.type)) {
+        throw new Error('Transient source contains an unsupported item type');
       }
 
       if (!fs.existsSync(targetDirname)) {
         throw new Error(`Target directory: ${targetDirname} does not exist`);
+      }
+      if (isTransientPath(targetDirname)) {
+        throw new Error('Transient requests must be saved to a persistent collection');
       }
 
       validatePathIsInsideCollection(targetDirname);
@@ -595,35 +1039,81 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       if (!collectionPath) {
         throw new Error('Could not determine collection for target directory');
       }
+      const realCollectionPath = fs.realpathSync(collectionPath);
+      const realTargetDirname = fs.realpathSync(targetDirname);
+      if (!isPathInside(realCollectionPath, realTargetDirname)) {
+        throw new Error('Target directory resolves outside the selected collection');
+      }
       const targetFormat = getCollectionFormat(collectionPath);
 
       const filename = targetFilename || path.basename(sourcePathname);
+      if (filename !== path.basename(filename) || filename.includes('/') || filename.includes('\\')) {
+        throw new Error('Target filename must not contain path segments');
+      }
       const filenameWithoutExt = filename.replace(/\.(bru|yml)$/, '');
+      if (!validateName(filenameWithoutExt)) {
+        throw new Error('Target filename is invalid');
+      }
       const finalFilename = `${filenameWithoutExt}.${targetFormat}`;
-      const targetPathname = path.join(targetDirname, finalFilename);
+      const logicalTargetPathname = path.join(targetDirname, finalFilename);
+      const targetPathname = path.join(realTargetDirname, finalFilename);
+      validatePathIsInsideCollection(logicalTargetPathname);
 
       if (fs.existsSync(targetPathname)) {
         throw new Error(`A file with the name "${finalFilename}" already exists in the target location`);
       }
 
-      const actualSourceFormat = sourceFormat || 'yml';
       const needsConversion = actualSourceFormat !== targetFormat;
 
       let finalContent;
+      let examplesToSync = Array.isArray(request.examples) ? request.examples : [];
       if (needsConversion) {
-        const { parseRequest, stringifyRequest } = require('@usebruno/filestore');
-        const sourceContent = await fs.promises.readFile(sourcePathname, 'utf8');
-        const parsedRequest = parseRequest(sourceContent, { format: actualSourceFormat });
-        const mergedRequest = { ...parsedRequest, ...request };
-        syncExampleUidsCache(sourcePathname, mergedRequest.examples);
+        const mergedRequest = { ...parsedSourceRequest, ...request };
+        examplesToSync = Array.isArray(mergedRequest.examples) ? mergedRequest.examples : [];
         finalContent = stringifyRequest(mergedRequest, { format: targetFormat });
+      } else if (typeof rawContent === 'string') {
+        if (!validateName(request.name) || !Number.isSafeInteger(request.seq) || request.seq < 1) {
+          throw new Error('Invalid request metadata');
+        }
+        try {
+          finalContent = patchRequestMetadata(rawContent, {
+            name: request.name,
+            seq: request.seq
+          }, { format: targetFormat });
+        } catch {
+          throw new Error('Transient request contains invalid raw content');
+        }
       } else {
-        syncExampleUidsCache(sourcePathname, request.examples);
         finalContent = await stringifyRequestViaWorker(request, { format: targetFormat });
       }
 
-      await writeFile(targetPathname, finalContent);
-      return { newPathname: targetPathname };
+      if (Buffer.byteLength(finalContent, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Saved request content exceeds the 50 MB limit');
+      }
+      let parsedFinalContent;
+      try {
+        parsedFinalContent = await parseRequestViaWorker(finalContent, { format: targetFormat });
+        await itemSchema.validate(normalizeParsedRequestForSchema(parsedFinalContent));
+      } catch {
+        throw new Error('Saved request content is invalid');
+      }
+      if (!TRANSIENT_ITEM_TYPES.has(parsedFinalContent.type)
+        || parsedFinalContent.type !== request.type
+        || parsedFinalContent.name !== request.name
+        || parsedFinalContent.seq !== request.seq) {
+        throw new Error('Saved request metadata did not round-trip safely');
+      }
+
+      const currentRealCollectionPath = fs.realpathSync(collectionPath);
+      const currentRealTargetDirname = fs.realpathSync(targetDirname);
+      if (path.relative(realCollectionPath, currentRealCollectionPath) !== ''
+        || path.relative(realTargetDirname, currentRealTargetDirname) !== ''
+        || !isPathInside(currentRealCollectionPath, currentRealTargetDirname)) {
+        throw new Error('Save target changed while the request was being prepared');
+      }
+      await writeNewFile(targetPathname, finalContent);
+      syncExampleUidsCache(logicalTargetPathname, examplesToSync);
+      return { newPathname: logicalTargetPathname };
     } catch (error) {
       return Promise.reject(error);
     }
@@ -635,6 +1125,9 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       for (let r of requestsToSave) {
         const request = r.item;
         const pathname = r.pathname;
+        if (isTransientPath(pathname)) {
+          throw new Error('Transient requests must be saved with Save As');
+        }
 
         if (!fs.existsSync(pathname)) {
           throw new Error(`path: ${pathname} does not exist`);
@@ -643,7 +1136,7 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
         validatePathIsInsideCollection(pathname);
 
         const content = await stringifyRequestViaWorker(request, { format: r.format });
-        await writeFile(pathname, content);
+        await writeAuthorizedExistingFile(pathname, content);
       }
     } catch (error) {
       return Promise.reject(error);
@@ -652,13 +1145,17 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
 
   ipcMain.handle('renderer:save-file', async (event, pathname, content) => {
     try {
+      if (isTransientPath(pathname)) {
+        throw new Error('Transient requests must be saved with Save As');
+      }
+
       validatePathIsInsideCollection(pathname);
 
       if (!fs.existsSync(pathname)) {
         throw new Error(`path: ${pathname} does not exist`);
       }
 
-      await writeFile(pathname, content);
+      await writeAuthorizedExistingFile(pathname, content);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -707,6 +1204,12 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
   // update variable in request/folder/collection file
   ipcMain.handle('renderer:update-variable-in-file', async (event, pathname, variable, scopeType, collectionRoot, format) => {
     try {
+      if (isTransientPath(pathname)) {
+        throw new Error('Transient files cannot be updated in place');
+      }
+      if (Buffer.byteLength(JSON.stringify(variable), 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Variable payload is too large');
+      }
       validatePathIsInsideCollection(pathname);
 
       if (!fs.existsSync(pathname)) {
@@ -725,7 +1228,7 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       _.set(parsedData, varsPath, updatedVariables);
 
       const content = await stringifyByType(parsedData, scopeType, collectionRoot, format);
-      await writeFile(pathname, content);
+      await writeAuthorizedExistingFile(pathname, content);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -1042,6 +1545,9 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
   // rename item
   ipcMain.handle('renderer:rename-item-name', async (event, { itemPath, newName, collectionPathname }) => {
     try {
+      if (isTransientPath(itemPath)) {
+        throw new Error('Transient items cannot be renamed in place');
+      }
       validatePathIsInsideCollection(itemPath);
 
       if (!fs.existsSync(itemPath)) {
@@ -1089,7 +1595,11 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
   ipcMain.handle('renderer:rename-item-filename', async (event, { oldPath, newPath, newName, newFilename, collectionPathname }) => {
     const tempDir = path.join(os.tmpdir(), `temp-folder-${Date.now()}`);
     const isWindowsOSAndNotWSLPathAndItemHasSubDirectories = isDirectory(oldPath) && isWindowsOS() && !isWSLPath(oldPath) && hasSubDirectories(oldPath);
+    let movedUidMappings = false;
     try {
+      if (isTransientPath(oldPath) || isTransientPath(newPath)) {
+        throw new Error('Transient items cannot be renamed in place');
+      }
       validatePathIsInsideCollection(oldPath);
       validatePathIsInsideCollection(newPath);
 
@@ -1122,12 +1632,8 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
         const folderFileContent = await stringifyFolder(folderFileJsonContent, { format });
         await writeFile(folderFilePath, folderFileContent);
 
-        const requestFilesAtSource = await searchForRequestFiles(oldPath, collectionPathname);
-
-        for (let requestFile of requestFilesAtSource) {
-          const newRequestFilePath = requestFile.replace(oldPath, newPath);
-          moveRequestUid(requestFile, newRequestFilePath);
-        }
+        moveRequestUidsUnderPath(oldPath, newPath);
+        movedUidMappings = true;
 
         /**
          * If it is windows OS
@@ -1162,14 +1668,71 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       const data = await fs.promises.readFile(oldPath, 'utf8'); // Use async read
       const jsonData = parseRequest(data, { format });
       jsonData.name = newName;
-      moveRequestUid(oldPath, newPath);
+      moveRequestUidsUnderPath(oldPath, newPath);
+      movedUidMappings = true;
 
       const content = stringifyRequest(jsonData, { format });
-      await fs.promises.unlink(oldPath);
-      await writeFile(newPath, content);
+      const targetIsSource = fs.existsSync(newPath)
+        && path.relative(fs.realpathSync.native(oldPath), fs.realpathSync.native(newPath)) === '';
+      if (!targetIsSource) {
+        await writeNewFile(newPath, content);
+        try {
+          await unlinkFileWithRetry(oldPath);
+        } catch (error) {
+          try {
+            await unlinkFileWithRetry(newPath);
+          } catch (cleanupError) {
+            throw new Error(`Request rename failed and the replacement at ${newPath} could not be cleaned up`, {
+              cause: cleanupError
+            });
+          }
+          throw error;
+        }
+      } else {
+        const transactionId = randomUUID();
+        const temporaryPath = path.join(path.dirname(oldPath), `.${path.basename(oldPath)}-${transactionId}.tmp`);
+        const backupPath = path.join(path.dirname(oldPath), `.${path.basename(oldPath)}-${transactionId}.backup`);
+        let originalWasBackedUp = false;
+        let replacementWasInstalled = false;
+        await writeNewFile(temporaryPath, content);
+        try {
+          await fs.promises.rename(oldPath, backupPath);
+          originalWasBackedUp = true;
+          await fs.promises.copyFile(temporaryPath, newPath, fs.constants.COPYFILE_EXCL);
+          replacementWasInstalled = true;
+          await unlinkFileWithRetry(temporaryPath);
+          await unlinkFileWithRetry(backupPath);
+        } catch (error) {
+          await unlinkFileWithRetry(temporaryPath).catch(() => {});
+          if (originalWasBackedUp && !replacementWasInstalled) {
+            try {
+              await fs.promises.rename(backupPath, oldPath);
+            } catch (rollbackError) {
+              movedUidMappings = false;
+              throw new Error(`Request rename rollback failed; the original remains at ${backupPath}`, { cause: rollbackError });
+            }
+          } else if (replacementWasInstalled) {
+            try {
+              await unlinkFileWithRetry(newPath);
+              await fs.promises.rename(backupPath, oldPath);
+              await unlinkFileWithRetry(temporaryPath);
+            } catch (rollbackError) {
+              movedUidMappings = false;
+              throw new Error(`Request rename rollback failed; recovery files may remain beside ${oldPath}`, {
+                cause: rollbackError
+              });
+            }
+          }
+          throw error;
+        }
+      }
 
       return newPath;
     } catch (error) {
+      if (movedUidMappings) {
+        moveRequestUidsUnderPath(newPath, oldPath);
+      }
+
       // in case the rename file operations fails, and we see that the temp dir exists
       // and the old path does not exist, we need to restore the data from the temp dir to the old path
       if (isWindowsOSAndNotWSLPathAndItemHasSubDirectories) {
@@ -1192,13 +1755,22 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
     const resolvedFolderName = sanitizeName(path.basename(pathname));
     pathname = path.join(path.dirname(pathname), resolvedFolderName);
     try {
+      if (isTransientPath(pathname)) {
+        throw new Error('Folders cannot be created in transient storage');
+      }
       validatePathIsInsideCollection(pathname);
 
-      if (!fs.existsSync(pathname)) {
-        fs.mkdirSync(pathname);
-        const folderFilePath = path.join(pathname, `folder.${format}`);
+      const collectionPath = findCollectionPathByItemPath(pathname);
+      const realParentPath = fs.realpathSync.native(path.dirname(pathname));
+      if (!collectionPath || !isPathInside(fs.realpathSync.native(collectionPath), realParentPath)) {
+        throw new Error('Folder target resolves outside its collection');
+      }
+      const targetPathname = path.join(realParentPath, resolvedFolderName);
+      if (!pathEntryExists(targetPathname)) {
+        fs.mkdirSync(targetPathname);
+        const folderFilePath = path.join(targetPathname, `folder.${format}`);
         const content = await stringifyFolder(folderData, { format });
-        await writeFile(folderFilePath, content);
+        await writeNewFile(folderFilePath, content);
       } else {
         return Promise.reject(new Error('The directory already exists'));
       }
@@ -1217,19 +1789,14 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
           return Promise.reject(new Error('The directory does not exist'));
         }
 
-        // delete the request uid mappings
-        const requestFilesAtSource = await searchForRequestFiles(pathname, collectionPathname);
-        for (let requestFile of requestFilesAtSource) {
-          deleteRequestUid(requestFile);
-        }
-
-        fs.rmSync(pathname, { recursive: true, force: true });
+        fs.rmSync(pathname, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        deleteRequestUidsUnderPath(pathname);
       } else if (['http-request', 'graphql-request', 'grpc-request', 'ws-request'].includes(type)) {
         if (!fs.existsSync(pathname)) {
           return Promise.reject(new Error('The file does not exist'));
         }
 
-        deleteRequestUid(pathname);
+        deleteRequestUidsUnderPath(pathname);
 
         fs.unlinkSync(pathname);
       } else if (type === 'app') {
@@ -1251,12 +1818,56 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
   // This is a simpler handler specifically for cleaning up transient requests
   // tempDirectory: the collection's temp directory path to validate files belong to this collection
   ipcMain.handle('renderer:delete-transient-requests', async (event, filePaths, tempDirectory) => {
-    const brunoTempPrefix = getTransientCollectionPrefix();
+    if (!Array.isArray(filePaths)
+      || filePaths.length > 200
+      || filePaths.some((filePath) => typeof filePath !== 'string' || !path.isAbsolute(filePath))) {
+      throw new Error('Invalid transient request cleanup paths');
+    }
     const results = { deleted: [], skipped: [], errors: [] };
 
-    // Validate tempDirectory is within Bruno transient directory
+    // Restrict each cleanup call to one live collection or scratch transient root.
     const normalizedTempDir = tempDirectory ? path.normalize(tempDirectory) : null;
-    if (!normalizedTempDir || !normalizedTempDir.startsWith(brunoTempPrefix)) {
+    const transientRoot = normalizedTempDir ? getTransientRootPath(normalizedTempDir) : null;
+    if (!normalizedTempDir
+      || !transientRoot
+      || !isRegisteredTransientRoot(transientRoot)
+      || !isPathInside(transientRoot, normalizedTempDir)) {
+      return { deleted: [], skipped: filePaths.map((p) => ({ path: p, reason: 'Invalid temp directory' })), errors: [] };
+    }
+    let realTransientRoot;
+    if (fs.existsSync(transientRoot)) {
+      const realTransientBase = fs.realpathSync(getTransientDirectoryBase());
+      realTransientRoot = fs.realpathSync(transientRoot);
+      if (!isPathInside(realTransientBase, realTransientRoot)) {
+        return { deleted: [], skipped: filePaths.map((p) => ({ path: p, reason: 'Invalid temp directory' })), errors: [] };
+      }
+    }
+    if (!fs.existsSync(normalizedTempDir)) {
+      return {
+        deleted: [],
+        skipped: filePaths.map((filePath) => {
+          const normalizedPath = path.normalize(filePath);
+          const candidateRoot = getTransientRootPath(normalizedPath);
+          const trackedEntry = findTrackedTransientRequest(filePath);
+          const pathKey = trackedEntry?.key;
+          const trackedRequest = trackedEntry?.request;
+          if (candidateRoot
+            && path.relative(transientRoot, candidateRoot) === ''
+            && isPathInside(normalizedTempDir, normalizedPath)
+            && trackedRequest
+            && path.relative(trackedRequest.lexicalRoot, candidateRoot) === '') {
+            transientRequestPaths.delete(pathKey);
+            return { path: filePath, reason: 'File does not exist' };
+          }
+          return { path: filePath, reason: 'Not a tracked transient request' };
+        }),
+        errors: []
+      };
+    }
+
+    realTransientRoot = realTransientRoot || fs.realpathSync(transientRoot);
+    const realTempDir = fs.realpathSync(normalizedTempDir);
+    if (!isPathInside(realTransientRoot, realTempDir)) {
       return { deleted: [], skipped: filePaths.map((p) => ({ path: p, reason: 'Invalid temp directory' })), errors: [] };
     }
 
@@ -1264,21 +1875,43 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       try {
         // Safety check: only delete files within the collection's temp directory
         const normalizedPath = path.normalize(filePath);
-        if (!normalizedPath.startsWith(normalizedTempDir + path.sep) && normalizedPath !== normalizedTempDir) {
+        const candidateRoot = getTransientRootPath(normalizedPath);
+        const trackedEntry = findTrackedTransientRequest(normalizedPath);
+        const trackedPathKey = trackedEntry?.key;
+        const trackedRequest = trackedEntry?.request;
+        if (path.relative(getTransientRootPath(normalizedPath) || '', transientRoot) !== ''
+          || !isPathInside(normalizedTempDir, normalizedPath)
+          || !hasRequestExtension(normalizedPath)
+          || !findCollectionPathByItemPath(normalizedPath)
+          || !trackedRequest
+          || path.relative(trackedRequest.lexicalRoot, candidateRoot) !== ''
+          || path.relative(trackedRequest.realRoot, realTransientRoot) !== '') {
           results.skipped.push({ path: filePath, reason: 'Not in collection temp directory' });
           continue;
         }
 
         // Check if file exists before trying to delete
         if (!fs.existsSync(filePath)) {
+          transientRequestPaths.delete(trackedPathKey);
           results.skipped.push({ path: filePath, reason: 'File does not exist' });
           continue;
         }
 
-        // Delete the file and its UID mapping
-        deleteRequestUid(filePath);
-        fs.unlinkSync(filePath);
-        results.deleted.push(filePath);
+        const realParentPath = fs.realpathSync(path.dirname(normalizedPath));
+        if (!isPathInside(realTransientRoot, realParentPath)) {
+          results.skipped.push({ path: filePath, reason: 'Path resolves outside transient storage' });
+          continue;
+        }
+
+        const deleted = await unlinkFileWithRetry(filePath);
+        if (deleted) {
+          transientRequestPaths.delete(trackedPathKey);
+          deleteRequestUidsUnderPath(filePath);
+          results.deleted.push(filePath);
+        } else {
+          transientRequestPaths.delete(trackedPathKey);
+          results.skipped.push({ path: filePath, reason: 'File does not exist' });
+        }
       } catch (error) {
         results.errors.push({ path: filePath, error: error.message });
       }
@@ -1317,9 +1950,17 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
   });
 
   ipcMain.handle('renderer:remove-collection', async (event, collectionPath, collectionUid, workspacePath) => {
+    const isScratchCollection = isScratchCollectionPath(collectionPath);
+    const transientRoot = watcher?.tempDirectoryMap?.[collectionPath]
+      || (isScratchCollection ? collectionPath : null);
     if (watcher && mainWindow) {
-      watcher.removeWatcher(collectionPath, mainWindow, collectionUid);
+      await watcher.removeWatcher(collectionPath, mainWindow, collectionUid);
     }
+    forgetTrackedTransientRoot(transientRoot);
+    if (isScratchCollection) {
+      await fs.promises.rm(collectionPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+    unregisterScratchCollectionPath(collectionPath);
 
     await require('./mount').unmount(collectionUid).catch(() => {});
 
@@ -1537,6 +2178,9 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
 
   ipcMain.handle('renderer:clone-folder', async (event, itemFolder, collectionPath, collectionPathname) => {
     try {
+      if (isTransientPath(collectionPath)) {
+        throw new Error('Folders cannot be cloned into transient storage');
+      }
       validatePathIsInsideCollection(collectionPath);
 
       if (fs.existsSync(collectionPath)) {
@@ -1602,6 +2246,9 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       const format = getCollectionFormat(collectionPathname);
 
       for (let item of itemsToResequence) {
+        if (isTransientPath(item.pathname)) {
+          throw new Error('Transient items cannot be resequenced on disk');
+        }
         validatePathIsInsideCollection(item.pathname);
 
         if (item?.type === 'folder') {
@@ -1654,46 +2301,84 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
     }
   });
 
-  ipcMain.handle('renderer:move-file-item', async (event, itemPath, destinationPath) => {
-    try {
-      validatePathIsInsideCollection(itemPath);
-      validatePathIsInsideCollection(destinationPath);
-
-      const itemContent = fs.readFileSync(itemPath, 'utf8');
-      const newItemPath = path.join(destinationPath, path.basename(itemPath));
-
-      moveRequestUid(itemPath, newItemPath);
-
-      fs.unlinkSync(itemPath);
-      safeWriteFileSync(newItemPath, itemContent);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  });
-
   ipcMain.handle('renderer:move-item', async (event, { targetDirname, sourcePathname }) => {
+    let targetPathname;
+    let operationTargetPathname;
+    let movedUidMappings = false;
+    let copyCompleted = false;
+    let shouldRollbackUidMappings = true;
     try {
+      if (isTransientPath(sourcePathname) || isTransientPath(targetDirname)) {
+        throw new Error('Transient items cannot be moved');
+      }
       validatePathIsInsideCollection(sourcePathname);
       validatePathIsInsideCollection(targetDirname);
 
       if (fs.existsSync(targetDirname)) {
-        const sourceDirname = path.dirname(sourcePathname);
-        const pathnamesBefore = await getPaths(sourcePathname);
-        const pathnamesAfter = pathnamesBefore?.map((p) => p?.replace(sourceDirname, targetDirname));
-        await copyPath(sourcePathname, targetDirname);
+        const sourceCollectionPath = findCollectionPathByItemPath(sourcePathname);
+        const targetCollectionPath = findCollectionPathByItemPath(targetDirname);
+        const realSourcePathname = fs.realpathSync(sourcePathname);
+        const realTargetDirname = fs.realpathSync(targetDirname);
+        if (!sourceCollectionPath
+          || !targetCollectionPath
+          || !isPathInside(fs.realpathSync(sourceCollectionPath), realSourcePathname)
+          || !isPathInside(fs.realpathSync(targetCollectionPath), realTargetDirname)) {
+          throw new Error('Move path resolves outside its collection');
+        }
+        if (fs.lstatSync(realSourcePathname).isDirectory()
+          && isPathInside(realSourcePathname, realTargetDirname)) {
+          throw new Error('A folder cannot be moved into itself');
+        }
+        targetPathname = path.join(targetDirname, path.basename(sourcePathname));
+        operationTargetPathname = path.join(realTargetDirname, path.basename(sourcePathname));
+        if (pathEntryExists(operationTargetPathname)) {
+          throw new Error(`Target path: ${targetPathname} already exists`);
+        }
+        moveRequestUidsUnderPath(sourcePathname, targetPathname);
+        movedUidMappings = true;
+        await copyPath(sourcePathname, realTargetDirname);
+        copyCompleted = true;
         await removePath(sourcePathname);
-        // move the request uids of the previous file/folders to the new file/folder items
-        pathnamesAfter?.forEach((_, index) => {
-          moveRequestUid(pathnamesBefore[index], pathnamesAfter[index]);
-        });
       }
     } catch (error) {
+      let sourceWasRestored = !copyCompleted;
+      let rollbackError;
+      if (operationTargetPathname && fsExtra.pathExistsSync(operationTargetPathname)) {
+        try {
+          if (copyCompleted) {
+            await fsExtra.copy(operationTargetPathname, sourcePathname, { overwrite: true });
+            sourceWasRestored = true;
+          }
+          await fsExtra.remove(operationTargetPathname);
+        } catch (moveRollbackError) {
+          if (!sourceWasRestored) {
+            shouldRollbackUidMappings = false;
+          }
+          rollbackError = moveRollbackError;
+        }
+      }
+      if (movedUidMappings && shouldRollbackUidMappings) {
+        moveRequestUidsUnderPath(targetPathname, sourcePathname);
+      }
+      if (rollbackError) {
+        return Promise.reject(new Error(
+          `Item move failed and rollback also failed: ${rollbackError.message}`,
+          { cause: error }
+        ));
+      }
       return Promise.reject(error);
     }
   });
 
   ipcMain.handle('renderer:move-item-cross-format', async (event, { targetDirname, sourcePathname, sourceFormat, targetFormat }) => {
+    let targetPathname;
+    let operationTargetPathname;
+    let movedUidMappings = false;
+    let targetWasCreated = false;
     try {
+      if (isTransientPath(sourcePathname) || isTransientPath(targetDirname)) {
+        throw new Error('Transient items cannot be moved');
+      }
       if (!fs.existsSync(sourcePathname)) {
         throw new Error(`Source path: ${sourcePathname} does not exist`);
       }
@@ -1704,13 +2389,25 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       validatePathIsInsideCollection(sourcePathname);
       validatePathIsInsideCollection(targetDirname);
 
+      const sourceCollectionPath = findCollectionPathByItemPath(sourcePathname);
+      const targetCollectionPath = findCollectionPathByItemPath(targetDirname);
+      const realSourcePathname = fs.realpathSync(sourcePathname);
+      const realTargetDirname = fs.realpathSync(targetDirname);
+      if (!sourceCollectionPath
+        || !targetCollectionPath
+        || !isPathInside(fs.realpathSync(sourceCollectionPath), realSourcePathname)
+        || !isPathInside(fs.realpathSync(targetCollectionPath), realTargetDirname)) {
+        throw new Error('Move path resolves outside its collection');
+      }
+
       const sourceBasename = path.basename(sourcePathname);
       const filenameWithoutExt = sourceBasename.replace(/\.(bru|yml|yaml)$/, '');
       const targetExt = targetFormat === 'yml' ? 'yml' : 'bru';
       const targetFilename = `${filenameWithoutExt}.${targetExt}`;
-      const targetPathname = path.join(targetDirname, targetFilename);
+      targetPathname = path.join(targetDirname, targetFilename);
+      operationTargetPathname = path.join(realTargetDirname, targetFilename);
 
-      if (fs.existsSync(targetPathname)) {
+      if (pathEntryExists(operationTargetPathname)) {
         throw new Error(`A file with the name "${targetFilename}" already exists in the target location`);
       }
 
@@ -1718,42 +2415,64 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
       const parsedRequest = parseRequest(sourceContent, { format: sourceFormat });
       const finalContent = stringifyRequest(parsedRequest, { format: targetFormat });
 
-      await writeFile(targetPathname, finalContent);
+      moveRequestUidsUnderPath(sourcePathname, targetPathname);
+      movedUidMappings = true;
+      await writeNewFile(operationTargetPathname, finalContent);
+      targetWasCreated = true;
       await removePath(sourcePathname);
-
-      moveRequestUid(sourcePathname, targetPathname);
 
       return { newPathname: targetPathname };
     } catch (error) {
+      let rollbackError;
+      if (targetWasCreated && fs.existsSync(sourcePathname)) {
+        try {
+          await unlinkFileWithRetry(operationTargetPathname);
+        } catch (cleanupError) {
+          rollbackError = cleanupError;
+        }
+      }
+      if (movedUidMappings) {
+        moveRequestUidsUnderPath(targetPathname, sourcePathname);
+      }
+      if (rollbackError) {
+        return Promise.reject(new Error(
+          `Cross-format move failed and target cleanup also failed: ${rollbackError.message}`,
+          { cause: error }
+        ));
+      }
       return Promise.reject(error);
     }
   });
 
   ipcMain.handle('renderer:move-folder-item', async (event, folderPath, destinationPath) => {
+    let newFolderPath;
+    let movedUidMappings = false;
     try {
+      if (isTransientPath(folderPath) || isTransientPath(destinationPath)) {
+        throw new Error('Transient items cannot be moved');
+      }
       validatePathIsInsideCollection(folderPath);
       validatePathIsInsideCollection(destinationPath);
 
       const folderName = path.basename(folderPath);
-      const newFolderPath = path.join(destinationPath, folderName);
+      newFolderPath = path.join(destinationPath, folderName);
 
       if (!fs.existsSync(folderPath)) {
         throw new Error(`folder: ${folderPath} does not exist`);
       }
 
-      if (fs.existsSync(newFolderPath)) {
+      if (pathEntryExists(newFolderPath)) {
         throw new Error(`folder: ${newFolderPath} already exists`);
       }
 
-      const requestFilesAtSource = await searchForRequestFiles(folderPath);
-
-      for (let requestFile of requestFilesAtSource) {
-        const newRequestFilePath = requestFile.replace(folderPath, newFolderPath);
-        moveRequestUid(requestFile, newRequestFilePath);
-      }
+      moveRequestUidsUnderPath(folderPath, newFolderPath);
+      movedUidMappings = true;
 
       fs.renameSync(folderPath, newFolderPath);
     } catch (error) {
+      if (movedUidMappings) {
+        moveRequestUidsUnderPath(newFolderPath, folderPath);
+      }
       return Promise.reject(error);
     }
   });
@@ -1860,13 +2579,36 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
     }
   });
 
+  ipcMain.handle('renderer:stringify-request', async (event, request, format = 'bru') => {
+    try {
+      if (!['bru', 'yml'].includes(format) || !request || typeof request !== 'object' || Array.isArray(request)) {
+        throw new Error('Invalid request data');
+      }
+      const serializedRequest = JSON.stringify(request);
+      if (Buffer.byteLength(serializedRequest, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Request data exceeds the 50 MB limit');
+      }
+      await itemSchema.validate(request);
+      if (!TRANSIENT_ITEM_TYPES.has(request.type)) {
+        throw new Error('Unsupported request type');
+      }
+      const content = await stringifyRequestViaWorker(request, { format });
+      if (Buffer.byteLength(content, 'utf8') > MAX_TRANSIENT_REQUEST_BYTES) {
+        throw new Error('Request content exceeds the 50 MB limit');
+      }
+      return content;
+    } catch {
+      return Promise.reject(new Error('Request could not be converted to File Mode'));
+    }
+  });
+
   ipcMain.handle('renderer:convert-to-json', async (event, item, content, format = 'bru') => {
     try {
       const jsonContent = await parseRequestViaWorker(content, { format });
       const json = hydrateRequestWithUuid(jsonContent, item?.pathname);
       return json;
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(new Error('Invalid request content'));
     }
   });
 
@@ -2289,7 +3031,7 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
     watcher.addWatcher(mainWindow, collectionPathname, collectionUid, brunoConfig, false, shouldLoadCollectionAsync, { workspacePathname: workspacePathname || null });
 
     // Add watcher for transient directory
-    watcher.addTempDirectoryWatcher(mainWindow, tempDirectoryPath, collectionUid, collectionPathname);
+    await watcher.addTempDirectoryWatcher(mainWindow, tempDirectoryPath, collectionUid, collectionPathname);
 
     return tempDirectoryPath;
   });
@@ -2353,48 +3095,6 @@ const registerRendererEventHandlers = (mainWindow, watcher) => {
     } catch (error) {
       console.error('Error adding collection watcher:', error);
       throw error;
-    }
-  });
-
-  ipcMain.handle('renderer:save-scratch-request', async (event, { sourcePathname, targetDirname, targetFilename, request }) => {
-    try {
-      if (!fs.existsSync(sourcePathname)) {
-        throw new Error(`Source path: ${sourcePathname} does not exist`);
-      }
-
-      if (!fs.existsSync(targetDirname)) {
-        throw new Error(`Target directory: ${targetDirname} does not exist`);
-      }
-
-      validatePathIsInsideCollection(targetDirname);
-
-      const collectionPath = findCollectionPathByItemPath(targetDirname);
-      if (!collectionPath) {
-        throw new Error('Could not determine collection for target directory');
-      }
-      const format = getCollectionFormat(collectionPath);
-
-      const filename = targetFilename || path.basename(sourcePathname);
-      const filenameWithoutExt = filename.replace(/\.(bru|yml)$/, '');
-      const finalFilename = `${filenameWithoutExt}.${format}`;
-      const targetPathname = path.join(targetDirname, finalFilename);
-
-      if (fs.existsSync(targetPathname)) {
-        throw new Error(`A file with the name "${finalFilename}" already exists in the target location`);
-      }
-
-      const content = await stringifyRequestViaWorker(request, { format });
-
-      await writeFile(targetPathname, content);
-
-      if (request.examples) {
-        syncExampleUidsCache(collectionPath, request.examples);
-      }
-
-      return { newPathname: targetPathname };
-    } catch (error) {
-      console.error('Error saving scratch request:', error);
-      return Promise.reject(error);
     }
   });
 

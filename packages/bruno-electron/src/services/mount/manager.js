@@ -109,7 +109,7 @@ class MountManager {
         ignoreInitial: true,
         fileIndex: this.#getIndex()
       });
-      collectionWatcher.addTempDirectoryWatcher(entry.win, tempDirectoryPath, collectionUid, collectionPath);
+      await collectionWatcher.addTempDirectoryWatcher(entry.win, tempDirectoryPath, collectionUid, collectionPath);
     } catch (err) {
       this.#mounts.delete(collectionUid);
       throw err;
@@ -221,8 +221,11 @@ class MountManager {
   }
 
   async #emitTree(collectionUid, entry) {
-    const { getRequestUid } = require('../../cache/requestUids');
-    const tree = buildTree(entry.collectionPath, entry.state, { uidFor: getRequestUid });
+    const { getRequestUid, getExampleUid } = require('../../cache/requestUids');
+    const tree = buildTree(entry.collectionPath, entry.state, {
+      uidFor: getRequestUid,
+      exampleUidFor: getExampleUid
+    });
     await sendTree(collectionUid, entry.collectionPath, tree, entry.emit);
   }
 

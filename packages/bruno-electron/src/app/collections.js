@@ -15,6 +15,15 @@ const registerScratchCollectionPath = (scratchPath) => {
   scratchCollectionPaths.add(path.normalize(scratchPath));
 };
 
+const unregisterScratchCollectionPath = (scratchPath) => {
+  scratchCollectionPaths.delete(path.normalize(scratchPath));
+};
+
+const isScratchCollectionPath = (scratchPath) => {
+  const normalizedPath = path.normalize(scratchPath);
+  return [...scratchCollectionPaths].some((registeredPath) => path.relative(registeredPath, normalizedPath) === '');
+};
+
 // todo: bruno.json config schema validation errors must be propagated to the UI
 const configSchema = Yup.object({
   name: Yup.string().max(256, 'name must be 256 characters or less').required('name is required'),
@@ -197,5 +206,7 @@ module.exports = {
   getCollectionConfigFile,
   openCollection,
   openCollectionsByPathname,
-  registerScratchCollectionPath
+  registerScratchCollectionPath,
+  unregisterScratchCollectionPath,
+  isScratchCollectionPath
 };

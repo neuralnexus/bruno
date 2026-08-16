@@ -64,6 +64,9 @@ export const buildCommonLocators = (page: Page) => ({
   tabs: {
     allRequestTabs: () => page.locator('.request-tab'),
     requestTab: (requestName: string) => page.locator('.request-tab .tab-label').filter({ hasText: requestName }),
+    requestTabByName: (requestName: string) => page.getByTestId('request-tab').filter({ has: page.getByTestId('request-tab-name').getByText(requestName, { exact: true }) }),
+    requestTabLabelByName: (requestName: string) => page.getByTestId('request-tab').filter({ has: page.getByTestId('request-tab-name').getByText(requestName, { exact: true }) }).getByTestId('request-tab-label'),
+    contextMenuItem: (action: string) => page.locator(`[data-testid="menu-dropdown-${action}"]:visible`),
     folderTab: (folderName: string) => page.locator('.request-tab .tab-label').filter({ hasText: folderName }),
     collectionSettingsTab: () =>
       page.locator('.request-tab').filter({ has: page.locator('.tab-label', { hasText: 'Collection' }) }),

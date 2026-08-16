@@ -11,7 +11,8 @@ import {
   saveMultipleRequests,
   saveMultipleCollections,
   saveMultipleFolders,
-  saveEnvironment
+  saveEnvironment,
+  closeTabs
 } from 'providers/ReduxStore/slices/collections/actions';
 import {
   deleteRequestDraft,
@@ -165,9 +166,11 @@ const MigrateCollectionToYmlModal = () => {
     }
   };
 
-  const handleDiscardAllDrafts = () => {
+  const handleDiscardAllDrafts = async () => {
     if (isResolvingDrafts) return;
-    collectionDrafts.forEach((draft) => {
+    setIsResolvingDrafts(true);
+    const transientDrafts = collectionDrafts.filter((draft) => isItemARequest(draft) && draft.isTransient);
+    collectionDrafts.filter((draft) => !draft.isTransient).forEach((draft) => {
       switch (draft.type) {
         case 'collection':
           dispatch(deleteCollectionDraft({ collectionUid: draft.collectionUid }));
@@ -183,8 +186,10 @@ const MigrateCollectionToYmlModal = () => {
           break;
       }
     });
+    await dispatch(closeTabs({ tabUids: transientDrafts.map((draft) => draft.uid) }));
     setShowDraftsStep(false);
     startMigration();
+    setIsResolvingDrafts(false);
   };
 
   const handleSaveAllDrafts = async () => {

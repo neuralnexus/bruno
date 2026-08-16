@@ -18,11 +18,18 @@ import { newFolder, closeTabs, mountCollection, createCollection, browseDirector
 import { sanitizeName, validateName, validateNameError } from 'utils/common/regex';
 import { resolveRequestFilename } from 'utils/common/platform';
 import path, { normalizePath } from 'utils/common/path';
-import { transformRequestToSaveToFilesystem, findCollectionByUid, findItemInCollection, areItemsLoading } from 'utils/collections';
+import {
+  transformRequestToSaveToFilesystem,
+  findCollectionByUid,
+  findItemInCollection,
+  areItemsLoading,
+  isItemAFolder,
+  isItemARequest,
+  hasStructuredRequestChanges
+} from 'utils/collections';
 import { DEFAULT_COLLECTION_FORMAT } from 'utils/common/constants';
 import { itemSchema } from '@usebruno/schema';
 import { uuid } from 'utils/common';
-import { formatIpcError } from 'utils/common/error';
 import get from 'lodash/get';
 
 const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOpen = false, onClose, closeAfterSave = false }) => {
@@ -180,7 +187,7 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
       return;
     }
 
-    const targetCollection = selectedTargetCollection || collection;
+    const targetCollection = selectedTargetCollection || latestCollection || collection;
 
     try {
       const { ipcRenderer } = window;
@@ -201,20 +208,26 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
 
       const sanitizedFilename = sanitizeName(trimmedName);
 
-      const hasFileModeEdit = latestItem.draft?.raw != null && latestItem.draft.raw !== latestItem.raw;
+      const rawContent = latestItem.draft?.raw ?? latestItem.raw;
+      const hasAuthoritativeRaw = Boolean(
+        latestItem.hasFileModeDraft
+        || (typeof latestItem.draft?.raw === 'string' && latestItem.draft.raw !== latestItem.raw)
+      );
+      const shouldUseRawContent = hasAuthoritativeRaw
+        && (!hasStructuredRequestChanges(latestItem) || latestCollection?.fileMode);
       let baseItem;
-      if (hasFileModeEdit) {
+      if (shouldUseRawContent) {
         const rawSourceFormat = collection.format || DEFAULT_COLLECTION_FORMAT;
         try {
           const parsed = await ipcRenderer.invoke(
             'renderer:convert-to-json',
             latestItem,
-            latestItem.draft.raw,
+            rawContent,
             rawSourceFormat
           );
           baseItem = { ...latestItem, ...parsed, uid: latestItem.uid, pathname: latestItem.pathname };
-        } catch (err) {
-          toast.error(formatIpcError(err) || 'Invalid request content - fix it in file mode before saving');
+        } catch {
+          toast.error('Invalid request content - fix it in file mode before saving');
           return;
         }
       } else {
@@ -223,6 +236,13 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
 
       const itemToSave = { ...baseItem };
       itemToSave.name = sanitizedFilename;
+      const targetItems = selectedFolder?.items || targetCollection.items || [];
+      const persistedSequences = filter(
+        targetItems,
+        (targetItem) => !targetItem.isTransient
+          && (isItemAFolder(targetItem) || isItemARequest(targetItem) || targetItem.type === 'app')
+      ).map((targetItem) => Number(targetItem.seq) || 0);
+      itemToSave.seq = Math.max(0, ...persistedSequences) + 1;
       delete itemToSave.draft;
       delete itemToSave.raw;
 
@@ -234,14 +254,15 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
       const targetFilename = resolveRequestFilename(sanitizedFilename, targetFormat);
       const targetPathname = path.join(targetDirname, targetFilename);
 
-      await ipcRenderer.invoke('renderer:save-transient-request', {
+      const saveResult = await ipcRenderer.invoke('renderer:save-transient-request', {
         sourcePathname: item.pathname,
         targetDirname,
         targetFilename,
         request: transformedItem,
-        format: targetFormat,
-        sourceFormat
+        sourceFormat,
+        ...(shouldUseRawContent && sourceFormat === targetFormat ? { rawContent } : {})
       });
+      const savedPathname = saveResult?.newPathname || targetPathname;
 
       if (!closeAfterSave) {
         dispatch(
@@ -249,27 +270,19 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
             uid: uuid(),
             type: 'OPEN_REQUEST',
             collectionUid: targetCollection.uid,
-            itemPathname: targetPathname,
+            itemPathname: savedPathname,
             preview: false
           })
         );
       }
 
-      dispatch(closeTabs({ tabUids: [item.uid] }));
-
-      dispatch({
-        type: 'collections/deleteItem',
-        payload: {
-          itemUid: item.uid,
-          collectionUid: collection.uid
-        }
-      });
+      await dispatch(closeTabs({ tabUids: [item.uid] }));
 
       toast.success('Request saved successfully');
       handleClose();
-    } catch (err) {
-      toast.error(formatIpcError(err) || 'Failed to save request');
-      console.error('Error saving request:', err);
+    } catch {
+      toast.error('Failed to save request');
+      console.error('Failed to save transient request');
     }
   };
 

@@ -1,11 +1,15 @@
 import { collectionsSlice } from './index';
+import { getTreePathFromCollectionToItem } from 'utils/collections';
 
 const {
   setRequestVars,
   setFolderVars,
   setCollectionVars,
   updateFile,
-  wsResponseReceived
+  wsResponseReceived,
+  restoreDuplicatedRequest,
+  collectionAddFileEvent,
+  collectionLoadedFromTree
 } = collectionsSlice.actions;
 const reducer = collectionsSlice.reducer;
 
@@ -156,5 +160,136 @@ describe('wsResponseReceived — disconnecting', () => {
       status: 'DISCONNECTING',
       statusText: 'DISCONNECTING'
     });
+  });
+});
+
+describe('restoreDuplicatedRequest', () => {
+  it('keeps transient storage separate while restoring its draft and logical folder', () => {
+    const transientPath = '/tmp/transient/duplicate.yml';
+    const state = {
+      collections: [{
+        uid: 'col1',
+        items: [
+          {
+            uid: 'outer',
+            type: 'folder',
+            items: [{
+              uid: 'inner',
+              type: 'folder',
+              items: [{ uid: 'source', type: 'http-request', request: {} }]
+            }]
+          },
+          {
+            uid: 'duplicate',
+            type: 'http-request',
+            name: 'Request copy',
+            filename: 'duplicate.yml',
+            pathname: transientPath,
+            seq: 2,
+            isTransient: true,
+            request: { url: '' }
+          }
+        ]
+      }]
+    };
+    const action = restoreDuplicatedRequest({
+      collectionUid: 'col1',
+      itemPathname: transientPath,
+      logicalParentUid: 'inner',
+      logicalSourceItemUid: 'source',
+      hasFileModeDraft: true,
+      draftSnapshot: {
+        uid: 'snapshot',
+        type: 'http-request',
+        name: 'Request copy',
+        filename: 'source.yml',
+        pathname: '/collection/source.yml',
+        seq: 1,
+        request: { url: 'https://example.com/draft' },
+        examples: [{ uid: 'example', itemUid: 'snapshot' }],
+        raw: '# exact draft\n'
+      }
+    });
+
+    const next = reducer(state, action);
+    const collection = next.collections[0];
+    const duplicate = collection.items[1];
+
+    expect(collection.items).toHaveLength(2);
+    expect(duplicate).toMatchObject({
+      pathname: transientPath,
+      isTransient: true,
+      isTransientDuplicate: true,
+      logicalParentUid: 'inner',
+      logicalSourceItemUid: 'source',
+      hasFileModeDraft: true,
+      request: { url: 'https://example.com/draft' },
+      raw: '# exact draft\n',
+      examples: [{ uid: 'example', itemUid: 'duplicate' }],
+      draft: {
+        uid: 'duplicate',
+        filename: 'duplicate.yml',
+        pathname: transientPath,
+        isTransient: true,
+        request: { url: 'https://example.com/draft' },
+        examples: [{ uid: 'example', itemUid: 'duplicate' }],
+        raw: '# exact draft\n'
+      }
+    });
+    expect(getTreePathFromCollectionToItem(collection, duplicate).map((item) => item.uid)).toEqual([
+      'outer',
+      'inner',
+      'duplicate'
+    ]);
+
+    const repeated = reducer(next, action);
+    expect(repeated.collections[0].items.filter((item) => item.uid === 'duplicate')).toHaveLength(1);
+  });
+});
+
+describe('transient tree hydration', () => {
+  it('adds temp files directly at the collection root and preserves them across tree pushes', () => {
+    const transientPath = '/tmp/transient/duplicate.yml';
+    const state = {
+      collections: [{
+        uid: 'col1',
+        pathname: '/collection',
+        items: [{ uid: 'saved', type: 'http-request', pathname: '/collection/saved.yml', request: {} }]
+      }],
+      tempDirectories: { col1: '/tmp/transient' }
+    };
+
+    const withTransient = reducer(state, collectionAddFileEvent({
+      file: {
+        meta: { collectionUid: 'col1', pathname: transientPath, name: 'duplicate.yml' },
+        data: {
+          uid: 'duplicate',
+          type: 'http-request',
+          name: 'Temporary request',
+          seq: 1,
+          tags: [],
+          request: {},
+          settings: {},
+          examples: [],
+          raw: ''
+        }
+      }
+    }));
+
+    expect(withTransient.collections[0].items.map((item) => item.uid)).toEqual(['saved', 'duplicate']);
+    expect(withTransient.collections[0].items[1]).toMatchObject({
+      pathname: transientPath,
+      isTransient: true
+    });
+
+    const afterTreePush = reducer(withTransient, collectionLoadedFromTree({
+      collectionUid: 'col1',
+      tree: {
+        items: [{ uid: 'saved', type: 'http-request', pathname: '/collection/saved.yml', request: {} }],
+        environments: []
+      }
+    }));
+
+    expect(afterTreePush.collections[0].items.map((item) => item.uid)).toEqual(['saved', 'duplicate']);
   });
 });

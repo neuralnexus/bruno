@@ -1,0 +1,16 @@
+info:
+  name: gRPC Lookup
+  type: grpc
+  seq: 3
+
+grpc:
+  url: ""
+  method: ""
+  methodType: unary
+  auth: inherit
+  message:
+    - title: message 1
+      message: |-
+        {
+          "id": "tenant-1"
+        }
