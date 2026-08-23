@@ -12,7 +12,7 @@ jobs:
   unit-test:
     name: Unit Tests (macOS)
     timeout-minutes: 60
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NEXUS_RUNS_ON_MACOS) || '["macos-latest"]') }}
     permissions:
       contents: read
     steps:
@@ -26,7 +26,7 @@ jobs:
 
   cli-test:
     name: CLI Tests (macOS)
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NEXUS_RUNS_ON_MACOS) || '["macos-latest"]') }}
     permissions:
       checks: write
       pull-requests: write
@@ -78,7 +78,7 @@ jobs:
   ssl-test:
     name: SSL Tests (macOS)
     timeout-minutes: 60
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NEXUS_RUNS_ON_MACOS) || '["macos-latest"]') }}
     permissions:
       checks: write
       pull-requests: write
@@ -113,7 +113,7 @@ jobs:
   oauth1-tests:
     name: OAuth 1.0 Auth Tests (macOS)
     timeout-minutes: 60
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NEXUS_RUNS_ON_MACOS) || '["macos-latest"]') }}
     permissions:
       checks: write
       pull-requests: write
