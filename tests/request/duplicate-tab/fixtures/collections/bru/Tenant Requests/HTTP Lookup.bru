@@ -1,0 +1,35 @@
+meta {
+  name: HTTP Lookup
+  type: http
+  seq: 1
+}
+
+get {
+  url: http://localhost:8081/headers
+  body: none
+  auth: inherit
+}
+
+headers {
+  x-request-copy: retained
+}
+
+vars:pre-request {
+  request-marker: retained
+}
+
+script:pre-request {
+  // preserve this comment and fake name: untouched; seq: 999
+  req.setHeader('x-script-copy', 'retained');
+}
+
+assert {
+  res.status: eq 200
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+}

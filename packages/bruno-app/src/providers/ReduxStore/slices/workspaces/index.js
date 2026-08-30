@@ -1,5 +1,5 @@
 import { createSlice } from '@reduxjs/toolkit';
-import { normalizePath } from 'utils/common/path';
+import { areFileSystemPathsEqual } from 'utils/common/path';
 
 const DEFAULT_WORKSPACE_UID = 'default';
 
@@ -51,7 +51,7 @@ export const workspacesSlice = createSlice({
       if (workspace) {
         workspace.collections = workspace.collections || [];
         const existingCollection = workspace.collections.find((c) =>
-          c.uid === collection.uid || c.path === collection.path);
+          c.uid === collection.uid || areFileSystemPathsEqual(c.path, collection.path));
         if (!existingCollection) {
           workspace.collections.push(collection);
         }
@@ -62,11 +62,9 @@ export const workspacesSlice = createSlice({
       const { workspaceUid, collectionLocation } = action.payload;
       const workspace = state.workspaces.find((w) => w.uid === workspaceUid);
       if (workspace?.collections) {
-        const normalizedLocation = normalizePath(collectionLocation);
-        workspace.collections = workspace.collections.filter((c) => {
-          const normalizedPath = normalizePath(c.path);
-          return normalizedPath !== normalizedLocation;
-        });
+        workspace.collections = workspace.collections.filter(
+          (collection) => !areFileSystemPathsEqual(collection.path, collectionLocation)
+        );
       }
     },
 

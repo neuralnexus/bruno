@@ -22,13 +22,21 @@ import {
   IconAppWindow,
   IconEyeOff
 } from '@tabler/icons';
-import { useSelector, useDispatch } from 'react-redux';
+import { useSelector, useDispatch, useStore } from 'react-redux';
 import { addTab, focusTab, makeTabPermanent } from 'providers/ReduxStore/slices/tabs';
 import { handleCollectionItemDrop, sendRequest, showInFolder, pasteItem, saveRequest } from 'providers/ReduxStore/slices/collections/actions';
 import { toggleCollectionItem, addResponseExample } from 'providers/ReduxStore/slices/collections';
-import { insertTaskIntoQueue } from 'providers/ReduxStore/slices/app';
+import {
+  armOpenRequestTaskTimeout,
+  cancelTask,
+  createTaskLifecycle,
+  getCollectionTaskScope,
+  isCollectionTaskScopeCurrent,
+  isTaskLifecyclePending,
+  taskTerminalStatus
+} from 'providers/ReduxStore/middlewares/tasks/utils';
 import { uuid } from 'utils/common';
-import { copyRequest, setFocusedSidebarPath } from 'providers/ReduxStore/slices/app';
+import { copyRequest, insertTaskIntoQueue, setFocusedSidebarPath } from 'providers/ReduxStore/slices/app';
 import NewRequest from 'components/Sidebar/NewRequest';
 import NewFolder from 'components/Sidebar/NewFolder';
 import NewApp from 'components/Sidebar/NewApp';
@@ -75,6 +83,7 @@ import useKeybinding from 'hooks/useKeybinding';
 const CollectionItem = ({ item, collectionUid, collectionPathname, searchText }) => {
   const isMockServerEnabled = useBetaFeature(BETA_FEATURES.MOCK_SERVER);
   const { dropdownContainerRef } = useSidebarAccordion();
+  const store = useStore();
   const selectorInput = {
     itemUid: item.uid,
     itemPathname: item.pathname,
@@ -561,6 +570,8 @@ const CollectionItem = ({ item, collectionUid, collectionPathname, searchText })
     const existingExamples = item.draft?.examples || item.examples || [];
     const exampleIndex = existingExamples.length;
     const exampleUid = uuid();
+    const taskCollection = { uid: collectionUid, pathname: collectionPathname };
+    const taskScope = getCollectionTaskScope(store.getState(), taskCollection);
 
     dispatch(addResponseExample({
       itemUid: item.uid,
@@ -571,19 +582,47 @@ const CollectionItem = ({ item, collectionUid, collectionPathname, searchText })
       }
     }));
 
-    // Save the request
-    await dispatch(saveRequest(item.uid, collectionUid, true));
-
-    // Task middleware will track this and open the example in a new tab once the file is reloaded
+    const taskLifecycle = createTaskLifecycle(exampleUid);
     dispatch(insertTaskIntoQueue({
       uid: exampleUid,
+      taskLifecycleId: taskLifecycle.lifecycleId,
       type: 'OPEN_EXAMPLE',
       collectionUid: collectionUid,
+      ...taskScope,
       itemUid: item.uid,
       exampleIndex: exampleIndex,
       // Freshly created examples start blank, so open the tab in edit mode.
       openInEditMode: true
     }));
+
+    try {
+      await dispatch(saveRequest(item.uid, collectionUid, true));
+    } catch (error) {
+      if (isTaskLifecyclePending(taskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: exampleUid,
+          lifecycleId: taskLifecycle.lifecycleId,
+          reason: 'example write failed'
+        }));
+      }
+      throw error;
+    }
+
+    if (!isCollectionTaskScopeCurrent(store.getState(), taskCollection, taskScope)) {
+      if (isTaskLifecyclePending(taskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: exampleUid,
+          lifecycleId: taskLifecycle.lifecycleId,
+          status: taskTerminalStatus.INVALIDATED,
+          reason: 'example task scope changed'
+        }));
+      }
+    } else if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(armOpenRequestTaskTimeout({
+        taskUid: exampleUid,
+        lifecycleId: taskLifecycle.lifecycleId
+      }));
+    }
 
     toast.success(`Example "${name}" created successfully`);
     setCreateExampleModalOpen(false);

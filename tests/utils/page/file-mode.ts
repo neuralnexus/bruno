@@ -4,9 +4,12 @@ import { expect, Page, test } from '../../../playwright';
 const findShortcut = process.platform === 'darwin' ? 'Meta+f' : 'Control+f';
 
 export const buildFileModeLocators = (page: Page) => ({
-  editor: () => page.locator('.file-mode .CodeMirror'),
-  editorContent: () => page.locator('.file-mode .CodeMirror .CodeMirror-code'),
-  currentSearchMatch: () => page.locator('.file-mode .CodeMirror .cm-search-current'),
+  container: () => page.getByTestId('file-mode-editor'),
+  editor: () => page.getByTestId('file-mode-editor').locator('.CodeMirror'),
+  editorContent: () => page.getByTestId('file-mode-editor').locator('.CodeMirror-code'),
+  currentSearchMatch: () => page.getByTestId('file-mode-editor').locator('.cm-search-current'),
+  materializing: () => page.getByTestId('file-mode-materializing'),
+  materializationError: () => page.getByTestId('file-mode-materialization-error'),
   overflowMenu: () => page.getByTestId('more-actions'),
   fileModeMenuItem: () => page.getByTestId('more-actions-file-mode'),
   search: {
@@ -48,8 +51,26 @@ export const SEARCH_CONTENT = [
 export const switchToFileMode = async (page: Page) => {
   await test.step('Switch to File Mode', async () => {
     const fileMode = buildFileModeLocators(page);
-    await fileMode.overflowMenu().click();
-    await fileMode.fileModeMenuItem().click();
+    if (!(await fileMode.container().isVisible())) {
+      if (!(await fileMode.materializing().isVisible()) && !(await fileMode.materializationError().isVisible())) {
+        await fileMode.overflowMenu().click();
+        const menuItem = fileMode.fileModeMenuItem();
+        if ((await menuItem.innerText()).includes('Switch to File Mode')) {
+          await menuItem.click();
+        } else {
+          await page.keyboard.press('Escape');
+        }
+      }
+
+      try {
+        await fileMode.container().waitFor({ state: 'visible', timeout: 10000 });
+      } catch (error) {
+        if (await fileMode.materializationError().isVisible()) {
+          throw new Error('File Mode could not materialize the active request', { cause: error });
+        }
+        throw error;
+      }
+    }
     await fileMode.editor().waitFor({ state: 'visible' });
   });
 };
@@ -89,7 +110,7 @@ export const getFileModeRaw = async (page: Page): Promise<string> => {
 export const saveTransientViaModal = async (
   page: Page,
   requestName: string,
-  options: { collectionName?: string } = {}
+  options: { collectionName?: string; folderName?: string; waitForDismissal?: boolean } = {}
 ) => {
   await test.step(`Save transient request as "${requestName}"`, async () => {
     const { transientSaveModal } = buildFileModeLocators(page);
@@ -100,8 +121,20 @@ export const saveTransientViaModal = async (
       await expect(transientSaveModal.nameInput()).toBeVisible();
     }
 
+    if (options.folderName) {
+      const folder = transientSaveModal.card().getByRole('listitem').filter({
+        has: page.getByText(options.folderName, { exact: true })
+      });
+      await expect(folder).toBeVisible();
+      await folder.click();
+      await expect(folder).toBeHidden();
+    }
+
     await transientSaveModal.nameInput().fill(requestName);
     await transientSaveModal.saveButton().click();
+    if (options.waitForDismissal !== false) {
+      await transientSaveModal.card().waitFor({ state: 'hidden', timeout: 15000 });
+    }
   });
 };
 

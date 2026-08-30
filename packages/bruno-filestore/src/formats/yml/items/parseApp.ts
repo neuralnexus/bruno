@@ -4,6 +4,7 @@ import { uuid } from '../../../utils';
 export interface AppFile {
   info: {
     name?: string;
+    description?: string | { content?: string } | null;
     type: 'app';
     seq?: number;
     tags?: string[];
@@ -30,6 +31,13 @@ const parseApp = (ocApp: AppFile): BrunoItem => {
     filename: null,
     pathname: null
   };
+
+  // Read-only compatibility shim. stringifyApp rejects this field until older
+  // Bruno App readers can retain it during a structured re-save.
+  const description = typeof info.description === 'string' ? info.description : info.description?.content;
+  if (description?.trim().length) {
+    brunoItem.description = description;
+  }
 
   return brunoItem;
 };

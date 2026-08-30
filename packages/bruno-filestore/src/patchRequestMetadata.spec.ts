@@ -131,6 +131,33 @@ describe('patchRequestMetadata', () => {
       .toThrow('Tagged request metadata');
   });
 
+  test('preserves compatible explicit scalar tags', () => {
+    const content = 'info:\n  name: !!str old\n  type: http\n  seq: !!int 1\nhttp: {}\n';
+
+    const patched = patchRequestMetadata(content, { name: 'new', seq: 2 }, { format: 'yml' });
+
+    expect(patched).toBe('info:\n  name: !!str "new"\n  type: http\n  seq: !!int 2\nhttp: {}\n');
+    expect(parseRequest(patched, { format: 'yml' })).toMatchObject({ name: 'new', seq: 2 });
+  });
+
+  test('adds spacing after compatible tags on implicit-null scalars', () => {
+    const content = 'info:\n  name: !!str\n  type: http\n  seq: !!int\nhttp: {}\n';
+
+    const patched = patchRequestMetadata(content, { name: 'new', seq: 2 }, { format: 'yml' });
+
+    expect(patched).toBe('info:\n  name: !!str "new"\n  type: http\n  seq: !!int 2\nhttp: {}\n');
+    expect(parseRequest(patched, { format: 'yml' })).toMatchObject({ name: 'new', seq: 2 });
+  });
+
+  test('preserves spacing before inline comments on tagged implicit-null scalars', () => {
+    const content = 'info:\n  name: !!str # keep name\n  type: http\n  seq: !!int # keep seq\nhttp: {}\n';
+
+    const patched = patchRequestMetadata(content, { name: 'new', seq: 2 }, { format: 'yml' });
+
+    expect(patched).toBe('info:\n  name: !!str "new" # keep name\n  type: http\n  seq: !!int 2 # keep seq\nhttp: {}\n');
+    expect(parseRequest(patched, { format: 'yml' })).toMatchObject({ name: 'new', seq: 2 });
+  });
+
   test('adds a missing sequence after an explicit collection key in a flow map', () => {
     const content = 'info: {\n  name: old,\n  type: http,\n  ? [x-extension, variant]\n}\nhttp: {}\n';
     const patched = patchRequestMetadata(content, { name: 'new', seq: 3 }, { format: 'yml' });

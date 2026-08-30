@@ -1,7 +1,120 @@
-export const sendNetworkRequest = async (item, collection, environment, runtimeVariables) => {
+import {
+  areFileSystemPathsEqual,
+  getCollectionTaskScope
+} from 'providers/ReduxStore/middlewares/tasks/utils';
+import { getWorkspaceSwitchGeneration } from 'providers/ReduxStore/workspace-switch-generation';
+import { getFileSystemPathKey } from 'utils/common/path';
+
+export const getActiveWorkspaceContext = (state) => {
+  const workspaceUid = state?.workspaces?.activeWorkspaceUid;
+  if (typeof workspaceUid !== 'string' || !workspaceUid) {
+    throw new Error('Active workspace context is required to execute a request');
+  }
+
+  const activeWorkspace = state.workspaces?.workspaces?.find((workspace) => workspace.uid === workspaceUid);
+  return {
+    workspaceUid,
+    ...(typeof activeWorkspace?.pathname === 'string' && activeWorkspace.pathname
+      ? { workspacePathname: activeWorkspace.pathname }
+      : {})
+  };
+};
+
+const requireWorkspaceContext = (workspaceContext) => {
+  if (typeof workspaceContext?.workspaceUid !== 'string' || !workspaceContext.workspaceUid) {
+    throw new Error('Active workspace context is required to execute a request');
+  }
+  if (workspaceContext.workspacePathname !== undefined
+    && (typeof workspaceContext.workspacePathname !== 'string' || !workspaceContext.workspacePathname)) {
+    throw new Error('Active workspace context is invalid');
+  }
+
+  return workspaceContext;
+};
+
+export const getActiveWsConnectionContext = (state, collection) => {
+  const workspaceContext = getActiveWorkspaceContext(state);
+  const collectionScope = getCollectionTaskScope(state, collection);
+
+  return {
+    ...workspaceContext,
+    switchGeneration: getWorkspaceSwitchGeneration(),
+    collectionUid: collection.uid,
+    collectionPathname: collectionScope.collectionPathname,
+    mountGeneration: collectionScope.mountGeneration
+  };
+};
+
+const wsConnectionOwners = new Map();
+const wsConnectionLocks = new Map();
+
+const createStaleWsContextError = () => new Error('WebSocket connection context became stale');
+
+const requireWsConnectionContext = (item, collection, workspaceContext) => {
+  const context = requireWorkspaceContext(workspaceContext);
+  const hasValidMountGeneration = typeof context.mountGeneration === 'string'
+    ? Boolean(context.mountGeneration)
+    : Number.isSafeInteger(context.mountGeneration);
+  if (!Number.isSafeInteger(context.switchGeneration)
+    || context.collectionUid !== collection?.uid
+    || !areFileSystemPathsEqual(context.collectionPathname, collection?.pathname)
+    || !hasValidMountGeneration
+    || !item?.uid) {
+    throw new Error('WebSocket connection requires a verified workspace and collection session');
+  }
+
+  return {
+    context,
+    scopeKey: JSON.stringify([
+      item.uid,
+      context.workspaceUid,
+      getFileSystemPathKey(context.workspacePathname) || context.workspacePathname || null,
+      context.switchGeneration,
+      context.collectionUid,
+      getFileSystemPathKey(context.collectionPathname),
+      typeof context.mountGeneration === 'string'
+        ? getFileSystemPathKey(context.mountGeneration) || context.mountGeneration
+        : context.mountGeneration
+    ])
+  };
+};
+
+const isWsConnectionContextCurrent = (scope) => (
+  scope.context.switchGeneration === getWorkspaceSwitchGeneration()
+);
+
+const withWsConnectionLock = (requestId, operation) => {
+  const previous = wsConnectionLocks.get(requestId) || Promise.resolve();
+  const current = previous.catch(() => {}).then(operation);
+  wsConnectionLocks.set(requestId, current);
+  return current.finally(() => {
+    if (wsConnectionLocks.get(requestId) === current) {
+      wsConnectionLocks.delete(requestId);
+    }
+  });
+};
+
+const invokeCloseWsConnection = async (requestId) => {
+  const result = await window.ipcRenderer.invoke('renderer:ws:close-connection', requestId);
+  if (result?.success === false) {
+    throw new Error(result.error || 'Failed to close WebSocket connection');
+  }
+  wsConnectionOwners.delete(requestId);
+  return result;
+};
+
+const rejectStaleWsConnectionContext = async (requestId, scope) => {
+  const owner = wsConnectionOwners.get(requestId);
+  if (!owner || owner.scopeKey === scope.scopeKey) {
+    await invokeCloseWsConnection(requestId).catch(() => {});
+  }
+  throw createStaleWsContextError();
+};
+
+export const sendNetworkRequest = async (item, collection, environment, runtimeVariables, workspaceContext) => {
   return new Promise((resolve, reject) => {
     if (['http-request', 'graphql-request'].includes(item.type)) {
-      sendHttpRequest(item, collection, environment, runtimeVariables)
+      sendHttpRequest(item, collection, environment, runtimeVariables, workspaceContext)
         .then((response) => {
           // if there is an error, we return the response object as is
           if (response?.error) {
@@ -28,9 +141,9 @@ export const sendNetworkRequest = async (item, collection, environment, runtimeV
   });
 };
 
-export const sendGrpcRequest = async (item, collection, environment, runtimeVariables) => {
+export const sendGrpcRequest = async (item, collection, environment, runtimeVariables, workspaceContext) => {
   return new Promise((resolve, reject) => {
-    startGrpcRequest(item, collection, environment, runtimeVariables)
+    startGrpcRequest(item, collection, environment, runtimeVariables, workspaceContext)
       .then((initialState) => {
         // Return an initial state object to update the UI
         // The real response data will be handled by event listeners
@@ -43,12 +156,13 @@ export const sendGrpcRequest = async (item, collection, environment, runtimeVari
   });
 };
 
-const sendHttpRequest = async (item, collection, environment, runtimeVariables) => {
+const sendHttpRequest = async (item, collection, environment, runtimeVariables, workspaceContext) => {
   return new Promise((resolve, reject) => {
     const { ipcRenderer } = window;
+    const context = requireWorkspaceContext(workspaceContext);
 
     ipcRenderer
-      .invoke('send-http-request', item, collection, environment, runtimeVariables)
+      .invoke('send-http-request', item, collection, environment, runtimeVariables, context)
       .then(resolve)
       .catch(reject);
   });
@@ -61,11 +175,12 @@ export const sendCollectionOauth2Request = async (collection, environment, runti
   });
 };
 
-export const fetchGqlSchema = async (endpoint, environment, request, collection) => {
+export const fetchGqlSchema = async (endpoint, environment, request, collection, workspaceContext) => {
   return new Promise((resolve, reject) => {
     const { ipcRenderer } = window;
+    const context = requireWorkspaceContext(workspaceContext);
 
-    ipcRenderer.invoke('fetch-gql-schema', endpoint, environment, request, collection).then(resolve).catch(reject);
+    ipcRenderer.invoke('fetch-gql-schema', endpoint, environment, request, collection, context).then(resolve).catch(reject);
   });
 };
 
@@ -77,16 +192,18 @@ export const cancelNetworkRequest = async (cancelTokenUid) => {
   });
 };
 
-export const startGrpcRequest = async (item, collection, environment, runtimeVariables) => {
+export const startGrpcRequest = async (item, collection, environment, runtimeVariables, workspaceContext) => {
   return new Promise((resolve, reject) => {
     const { ipcRenderer } = window;
     const request = item.draft ? item.draft : item;
+    const context = requireWorkspaceContext(workspaceContext);
 
     ipcRenderer.invoke('grpc:start-connection', {
       request,
       collection,
       environment,
-      runtimeVariables
+      runtimeVariables,
+      workspaceContext: context
     })
       .then(() => {
         resolve();
@@ -209,46 +326,87 @@ export const generateGrpcSampleMessage = async (methodPath, existingMessage = nu
   });
 };
 
-export const connectWS = async (item, collection, environment, runtimeVariables, options) => {
-  return new Promise((resolve, reject) => {
-    startWsConnection(item, collection, environment, runtimeVariables, options)
-      .then((initialState) => {
-        // Return an initial state object to update the UI
-        // The real response data will be handled by event listeners
-        resolve({
-          ...initialState,
-          timeline: []
-        });
-      })
-      .catch((err) => reject(err));
-  });
+const connectWsWithoutLock = async (item, collection, environment, runtimeVariables, options, workspaceContext) => {
+  const initialState = await startWsConnectionWithoutLock(
+    item,
+    collection,
+    environment,
+    runtimeVariables,
+    options,
+    workspaceContext
+  );
+  return {
+    ...initialState,
+    timeline: []
+  };
 };
+
+export const connectWS = async (item, collection, environment, runtimeVariables, options, workspaceContext) => (
+  withWsConnectionLock(item.uid, () => connectWsWithoutLock(
+    item,
+    collection,
+    environment,
+    runtimeVariables,
+    options,
+    workspaceContext
+  ))
+);
 
 /**
  * Connect only when there is no live or in-flight socket.
  * While CONNECTING, callers should just queueMessage — open flushes the queue.
  * While DISCONNECTING, wait for close to finish then open a fresh connection.
  */
-export const ensureWsConnection = async (item, collection, environment, runtimeVariables) => {
-  let { status } = await getWsConnectionStatus(item.uid);
+export const ensureWsConnection = async (item, collection, environment, runtimeVariables, workspaceContext) => {
+  const scope = requireWsConnectionContext(item, collection, workspaceContext);
+  return withWsConnectionLock(item.uid, async () => {
+    if (!isWsConnectionContextCurrent(scope)) {
+      return rejectStaleWsConnectionContext(item.uid, scope);
+    }
 
-  if (status === 'disconnecting') {
-    await closeWsConnection(item.uid);
-    ({ status } = await getWsConnectionStatus(item.uid));
-  }
+    let { status } = await getWsConnectionStatus(item.uid);
+    if (!isWsConnectionContextCurrent(scope)) {
+      return rejectStaleWsConnectionContext(item.uid, scope);
+    }
 
-  if (status === 'connected' || status === 'connecting') {
-    return;
-  }
+    const owner = wsConnectionOwners.get(item.uid);
+    const hasLiveConnection = status === 'connected' || status === 'connecting';
+    if (hasLiveConnection && owner?.scopeKey === scope.scopeKey) {
+      return;
+    }
 
-  await connectWS(item, collection, environment, runtimeVariables, { connectOnly: true });
+    if (status === 'disconnecting' || hasLiveConnection) {
+      await invokeCloseWsConnection(item.uid);
+      if (!isWsConnectionContextCurrent(scope)) {
+        return rejectStaleWsConnectionContext(item.uid, scope);
+      }
+      ({ status } = await getWsConnectionStatus(item.uid));
+      if (!isWsConnectionContextCurrent(scope)) {
+        return rejectStaleWsConnectionContext(item.uid, scope);
+      }
+      if (status === 'connected' || status === 'connecting' || status === 'disconnecting') {
+        throw new Error('Previous WebSocket connection did not close');
+      }
+    } else {
+      wsConnectionOwners.delete(item.uid);
+    }
+
+    await connectWsWithoutLock(
+      item,
+      collection,
+      environment,
+      runtimeVariables,
+      { connectOnly: true },
+      workspaceContext
+    );
+  });
 };
 
-export const sendWsRequest = async (item, collection, environment, runtimeVariables, selectedMessageIndex = 0) => {
-  await ensureWsConnection(item, collection, environment, runtimeVariables);
+export const sendWsRequest = async (item, collection, environment, runtimeVariables, selectedMessageIndex = 0, workspaceContext) => {
+  await ensureWsConnection(item, collection, environment, runtimeVariables, workspaceContext);
 
   // Send only the selected message by index
-  const result = await queueWsMessage(item, collection, environment, runtimeVariables, selectedMessageIndex);
+  const result = await queueWsMessage(item, collection, environment, runtimeVariables, selectedMessageIndex, workspaceContext);
 
   if (result.success) {
     return {};
@@ -266,42 +424,83 @@ export const sendWsRequest = async (item, collection, environment, runtimeVariab
  * @param {number} selectedMessageIndex - Index of the message to queue
  * @returns {Promise<Object>} - The result of the queue operation
  */
-export const queueWsMessage = async (item, collection, environment, runtimeVariables, selectedMessageIndex) => {
-  return new Promise((resolve, reject) => {
-    const { ipcRenderer } = window;
-    ipcRenderer.invoke('renderer:ws:queue-message', {
+export const queueWsMessage = async (item, collection, environment, runtimeVariables, selectedMessageIndex, workspaceContext) => {
+  const scope = requireWsConnectionContext(item, collection, workspaceContext);
+  return withWsConnectionLock(item.uid, async () => {
+    if (!isWsConnectionContextCurrent(scope)) {
+      return rejectStaleWsConnectionContext(item.uid, scope);
+    }
+    if (wsConnectionOwners.get(item.uid)?.scopeKey !== scope.scopeKey) {
+      throw new Error('WebSocket connection belongs to another workspace or collection session');
+    }
+
+    const result = await window.ipcRenderer.invoke('renderer:ws:queue-message', {
       item,
       collection,
       environment,
       runtimeVariables,
-      selectedMessageIndex
-    }).then(resolve).catch(reject);
+      selectedMessageIndex,
+      workspaceContext: scope.context
+    });
+    if (!isWsConnectionContextCurrent(scope)) {
+      return rejectStaleWsConnectionContext(item.uid, scope);
+    }
+    return result;
   });
 };
 
-export const startWsConnection = async (item, collection, environment, runtimeVariables, options) => {
-  return new Promise((resolve, reject) => {
-    const { ipcRenderer } = window;
+const startWsConnectionWithoutLock = async (
+  item,
+  collection,
+  environment,
+  runtimeVariables,
+  options,
+  workspaceContext
+) => {
+  const scope = requireWsConnectionContext(item, collection, workspaceContext);
+  if (!isWsConnectionContextCurrent(scope)) {
+    return rejectStaleWsConnectionContext(item.uid, scope);
+  }
+
+  const owner = { scopeKey: scope.scopeKey };
+  wsConnectionOwners.set(item.uid, owner);
+  try {
     const request = item.draft ? item.draft : item;
     const settings = item.draft ? item.draft.settings : item.settings;
+    await window.ipcRenderer.invoke('renderer:ws:start-connection', {
+      request,
+      collection,
+      environment,
+      runtimeVariables,
+      settings,
+      options,
+      workspaceContext: scope.context
+    });
+  } catch (error) {
+    if (!isWsConnectionContextCurrent(scope)) {
+      return rejectStaleWsConnectionContext(item.uid, scope);
+    }
+    if (wsConnectionOwners.get(item.uid) === owner) {
+      wsConnectionOwners.delete(item.uid);
+    }
+    throw error;
+  }
 
-    ipcRenderer
-      .invoke('renderer:ws:start-connection', {
-        request,
-        collection,
-        environment,
-        runtimeVariables,
-        settings,
-        options
-      })
-      .then(() => {
-        resolve();
-      })
-      .catch((err) => {
-        reject(err);
-      });
-  });
+  if (!isWsConnectionContextCurrent(scope) || wsConnectionOwners.get(item.uid) !== owner) {
+    return rejectStaleWsConnectionContext(item.uid, scope);
+  }
 };
+
+export const startWsConnection = async (item, collection, environment, runtimeVariables, options, workspaceContext) => (
+  withWsConnectionLock(item.uid, () => startWsConnectionWithoutLock(
+    item,
+    collection,
+    environment,
+    runtimeVariables,
+    options,
+    workspaceContext
+  ))
+);
 
 /**
  * Sends a message to an existing WebSocket connection
@@ -322,10 +521,7 @@ export const sendWsMessage = async (item, collectionUid, message) => {
  * @returns {Promise<Object>} - The result of the close operation
  */
 export const closeWsConnection = async (requestId) => {
-  return new Promise((resolve, reject) => {
-    const { ipcRenderer } = window;
-    ipcRenderer.invoke('renderer:ws:close-connection', requestId).then(resolve).catch(reject);
-  });
+  return withWsConnectionLock(requestId, () => invokeCloseWsConnection(requestId));
 };
 
 /**

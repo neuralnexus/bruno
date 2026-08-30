@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { IconX } from '@tabler/icons';
 import StyledWrapper from './StyledWrapper';
 import useFocusTrap from 'hooks/useFocusTrap';
@@ -94,6 +94,7 @@ const Modal = ({
   footerLeft,
   disableCloseOnOutsideClick,
   disableEscapeKey,
+  canClose,
   onClick,
   closeModalFadeTimeout = 500,
   dataTestId,
@@ -101,9 +102,38 @@ const Modal = ({
   noPadding
 }) => {
   const modalRef = useRef(null);
+  const closeTimeoutRef = useRef(null);
+  const isClosingRef = useRef(false);
+  const isMountedRef = useRef(false);
   const [isClosing, setIsClosing] = useState(false);
 
-  const handleKeydown = (event) => {
+  const closeModal = useCallback((args) => {
+    if (isClosingRef.current) return;
+
+    try {
+      if (canClose?.(args) === false) return;
+    } catch {
+      return;
+    }
+
+    isClosingRef.current = true;
+    setIsClosing(true);
+    closeTimeoutRef.current = setTimeout(async () => {
+      closeTimeoutRef.current = null;
+      try {
+        await handleCancel?.(args);
+      } finally {
+        // A cancel handler may navigate within a modal instead of unmounting it.
+        // Let the surviving instance accept a later close request.
+        if (isMountedRef.current) {
+          isClosingRef.current = false;
+          setIsClosing(false);
+        }
+      }
+    }, closeModalFadeTimeout);
+  }, [canClose, closeModalFadeTimeout, handleCancel]);
+
+  const handleKeydown = useCallback((event) => {
     const { keyCode, shiftKey, ctrlKey, altKey, metaKey } = event;
 
     // Only handle events from elements inside this modal
@@ -123,21 +153,26 @@ const Modal = ({
         }
       }
     }
-  };
+  }, [closeModal, confirmDisabled, disableEscapeKey, handleConfirm]);
 
   useFocusTrap(modalRef);
-
-  const closeModal = (args) => {
-    setIsClosing(true);
-    setTimeout(() => handleCancel(args), closeModalFadeTimeout);
-  };
 
   useEffect(() => {
     document.addEventListener('keydown', handleKeydown, false);
     return () => {
       document.removeEventListener('keydown', handleKeydown);
     };
-  }, [disableEscapeKey, document, handleConfirm, confirmDisabled]);
+  }, [handleKeydown]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (closeTimeoutRef.current) {
+        clearTimeout(closeTimeoutRef.current);
+      }
+    };
+  }, []);
 
   let classes = 'bruno-modal';
   if (isClosing) {
@@ -180,6 +215,7 @@ const Modal = ({
       {/* Clicking on backdrop closes the modal */}
       <div
         className="bruno-modal-backdrop"
+        data-testid="modal-backdrop"
         onClick={
           disableCloseOnOutsideClick
             ? null

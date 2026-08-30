@@ -1,31 +1,52 @@
 import { test, expect } from '../../playwright';
-import { createTransientRequest, fillRequestUrl, closeAllCollections, createCollection, sendRequest, clickResponseAction } from '../utils/page';
+import {
+  closeAllCollections,
+  closeAllTabs,
+  clickResponseAction,
+  createCollection,
+  createFolder,
+  createTransientRequest,
+  expandFolder,
+  fillRequestUrl,
+  saveTransientViaModal,
+  sendRequest
+} from '../utils/page';
 import { buildCommonLocators } from '../utils/page/locators';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+  createTransientRequestViaIpc,
+  deleteTransientRequestsViaIpc,
+  findTransientRootForCollection,
+  getElectronUserDataPath
+} from './helpers';
 
 const saveShortcut = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
+const COLLECTION_NAME = 'transient-requests-test';
+const SAVE_FOLDER_NAME = 'Saved Requests';
 
-test.describe.serial('Transient Requests', () => {
+test.describe('Transient Requests', () => {
   let locators: ReturnType<typeof buildCommonLocators>;
+  let collectionPath: string;
 
-  test.beforeAll(async ({ page, createTmpDir }) => {
+  test.beforeEach(async ({ page, createTmpDir }) => {
     locators = buildCommonLocators(page);
 
-    // Create a temporary collection
-    const collectionPath = await createTmpDir('transient-collection');
-    await createCollection(page, 'transient-requests-test', collectionPath);
+    const collectionLocation = await createTmpDir('transient-collection');
+    collectionPath = path.join(collectionLocation, COLLECTION_NAME);
+    await createCollection(page, COLLECTION_NAME, collectionLocation, 'bru');
 
-    // Verify the collection is loaded
     await test.step('Verify test collection is loaded', async () => {
-      await expect(locators.sidebar.collection('transient-requests-test')).toBeVisible();
-      await locators.sidebar.collection('transient-requests-test').click();
+      await expect(locators.sidebar.collection(COLLECTION_NAME)).toBeVisible();
+      await locators.sidebar.collection(COLLECTION_NAME).click();
     });
   });
 
-  test.afterAll(async ({ page }) => {
-    // Clean up all collections
-    await closeAllCollections(page);
+  test.afterEach(async ({ page }) => {
+    if (!page.isClosed()) {
+      await closeAllTabs(page);
+      await closeAllCollections(page);
+    }
   });
 
   test('Create transient HTTP request - should not appear in sidebar', async ({ page }) => {
@@ -37,66 +58,116 @@ test.describe.serial('Transient Requests', () => {
     });
 
     await test.step('Verify HTTP request tab is open', async () => {
-      const activeTab = page.locator('.request-tab.active');
-      await expect(activeTab).toBeVisible();
-      await expect(activeTab).toContainText('Untitled');
+      await expect(locators.tabs.activeRequestTabName()).toContainText('Untitled');
     });
 
     await test.step('Verify request is NOT in sidebar', async () => {
       // Click on the collection to ensure it's expanded
-      await locators.sidebar.collection('transient-requests-test').click();
-      await page.waitForTimeout(300);
+      await locators.sidebar.collection(COLLECTION_NAME).click();
 
       // Check that there are no requests in the collection
       // Transient requests should not appear in the sidebar
-      const collectionItems = page.locator('.collection-item-name');
-      await expect(collectionItems).toHaveCount(0);
+      await expect(locators.sidebar.itemRows()).toHaveCount(0);
     });
   });
 
-  test('Transient IPC persists a safe bootstrap instead of renderer request data', async ({ page, electronApp }) => {
-    const userDataPath = await electronApp.evaluate(({ app }) => app.getPath('userData'));
-    const transientBase = path.join(userDataPath, 'tmp', 'transient');
-    const transientRoots = (await fs.promises.readdir(transientBase, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith('bruno-') && !entry.name.startsWith('bruno-scratch-'));
-    expect(transientRoots).toHaveLength(1);
+  test('Transient IPC persists a safe bootstrap instead of renderer request data', async ({
+    page,
+    electronApp
+  }) => {
+    const secretMarkers = [
+      'url-secret',
+      'header-secret',
+      'auth-secret',
+      'body-secret',
+      'script-secret',
+      'variable-secret',
+      'param-secret',
+      'assertion-secret',
+      'test-secret',
+      'docs-secret'
+    ];
+    let targetPath!: string;
+    let transientRoot!: string;
 
-    const targetPath = path.join(transientBase, transientRoots[0].name, 'Security Test.yml');
-    await page.evaluate(async (pathname) => {
-      await (window as any).ipcRenderer.invoke('renderer:new-request', pathname, {
-        uid: 'securitytestuid000001',
-        type: 'http-request',
-        name: 'Security Test',
-        filename: 'Security Test',
-        seq: 999,
-        tags: [],
-        examples: [],
-        request: {
-          method: 'GET',
-          url: 'https://secret.example?token=top-secret',
-          headers: [],
-          params: [],
-          body: {
-            mode: 'none',
-            json: null,
-            text: null,
-            xml: null,
-            sparql: null,
-            multipartForm: [],
-            formUrlEncoded: [],
-            file: []
+    try {
+      await test.step('Forge a renderer payload containing secrets in every request section', async () => {
+        const userDataPath = await getElectronUserDataPath(electronApp);
+        const transientBase = path.join(userDataPath, 'tmp', 'transient');
+        const roots = (await fs.promises.readdir(transientBase, { withFileTypes: true }))
+          .filter((entry) => entry.isDirectory() && entry.name.startsWith('bruno-'));
+        expect(roots.length).toBeGreaterThan(1);
+        transientRoot = await findTransientRootForCollection(userDataPath, collectionPath);
+        targetPath = path.join(transientRoot, 'Security Test.bru');
+        await createTransientRequestViaIpc(page, targetPath, {
+          uid: 'securitytestuid000001',
+          type: 'http-request',
+          name: 'Security Test',
+          filename: 'Security Test',
+          seq: 999,
+          tags: [],
+          examples: [],
+          request: {
+            method: 'POST',
+            url: 'https://secret.example?token=url-secret',
+            headers: [{ uid: 'securityheaderuid0001', name: 'Authorization', value: 'header-secret', enabled: true }],
+            params: [{
+              uid: 'securityparamuid00001',
+              name: 'secret-param',
+              value: 'param-secret',
+              type: 'query',
+              enabled: true
+            }],
+            body: {
+              mode: 'json',
+              json: '{"token":"body-secret"}',
+              text: null,
+              xml: null,
+              sparql: null,
+              multipartForm: [],
+              formUrlEncoded: [],
+              file: []
+            },
+            script: { req: 'console.log("script-secret")', res: null },
+            vars: {
+              req: [{ uid: 'securityvariable00001', name: 'token', value: 'variable-secret', enabled: true }],
+              res: []
+            },
+            assertions: [{
+              uid: 'securityassertion0001',
+              name: 'res.body.assertion-secret',
+              operator: 'eq',
+              value: 'assertion-secret',
+              enabled: true
+            }],
+            auth: { mode: 'bearer', bearer: { token: 'auth-secret' } },
+            tests: 'test("test-secret", function () { expect(true).to.be.true; });',
+            docs: 'docs-secret'
           },
-          vars: { req: [], res: [] },
-          assertions: [],
-          auth: { mode: 'inherit' }
-        },
-        settings: {}
+          settings: {}
+        });
       });
-    }, targetPath);
 
-    const persistedContent = await fs.promises.readFile(targetPath, 'utf8');
-    expect(persistedContent).toContain('https://example.invalid');
-    expect(persistedContent).not.toContain('top-secret');
+      await test.step('Verify only the safe bootstrap reached disk', async () => {
+        const persistedContent = await fs.promises.readFile(targetPath, 'utf8');
+        expect(persistedContent).toContain('https://example.invalid');
+        for (const marker of secretMarkers) {
+          expect(persistedContent).not.toContain(marker);
+        }
+      });
+    } finally {
+      if (targetPath && transientRoot && fs.existsSync(targetPath) && !page.isClosed()) {
+        await test.step('Remove the forged request before continuing', async () => {
+          const cleanup = await deleteTransientRequestsViaIpc(
+            page,
+            targetPath,
+            transientRoot
+          );
+          expect(cleanup.errors).toEqual([]);
+          expect(cleanup.deleted).toContain(targetPath);
+        });
+      }
+    }
   });
 
   test('Create transient GraphQL request - should not appear in sidebar', async ({ page }) => {
@@ -108,15 +179,12 @@ test.describe.serial('Transient Requests', () => {
     });
 
     await test.step('Verify GraphQL request tab is open', async () => {
-      const activeTab = page.locator('.request-tab.active');
-      await expect(activeTab).toBeVisible();
-      await expect(activeTab).toContainText('Untitled');
+      await expect(locators.tabs.activeRequestTabName()).toContainText('Untitled');
     });
 
     await test.step('Verify request is NOT in sidebar', async () => {
       // Check that there are still no requests in the collection
-      const collectionItems = page.locator('.collection-item-name');
-      await expect(collectionItems).toHaveCount(0);
+      await expect(locators.sidebar.itemRows()).toHaveCount(0);
     });
   });
 
@@ -129,15 +197,12 @@ test.describe.serial('Transient Requests', () => {
     });
 
     await test.step('Verify gRPC request tab is open', async () => {
-      const activeTab = page.locator('.request-tab.active');
-      await expect(activeTab).toBeVisible();
-      await expect(activeTab).toContainText('Untitled');
+      await expect(locators.tabs.activeRequestTabName()).toContainText('Untitled');
     });
 
     await test.step('Verify request is NOT in sidebar', async () => {
       // Check that there are still no requests in the collection
-      const collectionItems = page.locator('.collection-item-name');
-      await expect(collectionItems).toHaveCount(0);
+      await expect(locators.sidebar.itemRows()).toHaveCount(0);
     });
   });
 
@@ -150,19 +215,20 @@ test.describe.serial('Transient Requests', () => {
     });
 
     await test.step('Verify WebSocket request tab is open', async () => {
-      const activeTab = page.locator('.request-tab.active');
-      await expect(activeTab).toBeVisible();
-      await expect(activeTab).toContainText('Untitled');
+      await expect(locators.tabs.activeRequestTabName()).toContainText('Untitled');
     });
 
     await test.step('Verify request is NOT in sidebar', async () => {
       // Check that there are still no requests in the collection
-      const collectionItems = page.locator('.collection-item-name');
-      await expect(collectionItems).toHaveCount(0);
+      await expect(locators.sidebar.itemRows()).toHaveCount(0);
     });
   });
 
   test('Save transient HTTP request - should appear in sidebar after save', async ({ page }) => {
+    await test.step('Create the save target folder', async () => {
+      await createFolder(page, SAVE_FOLDER_NAME, COLLECTION_NAME);
+    });
+
     await test.step('Create transient HTTP request', async () => {
       await createTransientRequest(page, {
         requestType: 'HTTP'
@@ -171,33 +237,15 @@ test.describe.serial('Transient Requests', () => {
     });
 
     await test.step('Trigger save action using keyboard shortcut', async () => {
-      // Try to save using Cmd+S (Mac) or Ctrl+S (other platforms)
       await page.keyboard.press(saveShortcut);
-      await page.waitForTimeout(500);
     });
 
     await test.step('Fill in save dialog', async () => {
-      // Wait for save modal to appear
-      const saveModal = page.locator('.bruno-modal-card').filter({ hasText: 'Save Request' });
-      await expect(saveModal).toBeVisible({ timeout: 5000 });
-
-      // Fill in request name
-      const requestNameInput = saveModal.locator('#request-name');
-      await requestNameInput.clear();
-      await requestNameInput.fill('Saved HTTP Request');
-
-      // Click Save button
-      await saveModal.getByRole('button', { name: 'Save' }).click();
-
-      // Wait for success toast
-      await page.waitForTimeout(1000);
+      await saveTransientViaModal(page, 'Saved HTTP Request', { folderName: SAVE_FOLDER_NAME });
     });
 
     await test.step('Verify saved request appears in sidebar', async () => {
-      // Check collection is expanded
-      await locators.sidebar.collection('transient-requests-test').click();
-
-      // Look for the saved request in sidebar
+      await expandFolder(page, SAVE_FOLDER_NAME);
       const savedRequest = locators.sidebar.request('Saved HTTP Request');
       await expect(savedRequest).toBeVisible();
     });
@@ -212,6 +260,10 @@ test.describe.serial('Transient Requests', () => {
   });
 
   test('Save transient GraphQL request - should appear in sidebar after save', async ({ page }) => {
+    await test.step('Create the save target folder', async () => {
+      await createFolder(page, SAVE_FOLDER_NAME, COLLECTION_NAME);
+    });
+
     await test.step('Create transient GraphQL request', async () => {
       await createTransientRequest(page, {
         requestType: 'GraphQL'
@@ -221,23 +273,14 @@ test.describe.serial('Transient Requests', () => {
 
     await test.step('Trigger save action using keyboard shortcut', async () => {
       await page.keyboard.press(saveShortcut);
-      await page.waitForTimeout(500);
     });
 
     await test.step('Fill in save dialog', async () => {
-      const saveModal = page.locator('.bruno-modal-card').filter({ hasText: 'Save Request' });
-      await expect(saveModal).toBeVisible({ timeout: 5000 });
-
-      const requestNameInput = saveModal.locator('#request-name');
-      await requestNameInput.clear();
-      await requestNameInput.fill('Saved GraphQL Request');
-
-      await saveModal.getByRole('button', { name: 'Save' }).click();
-      await page.waitForTimeout(1000);
+      await saveTransientViaModal(page, 'Saved GraphQL Request', { folderName: SAVE_FOLDER_NAME });
     });
 
     await test.step('Verify saved request appears in sidebar', async () => {
-      await locators.sidebar.collection('transient-requests-test').click();
+      await expandFolder(page, SAVE_FOLDER_NAME);
       const savedRequest = locators.sidebar.request('Saved GraphQL Request');
       await expect(savedRequest).toBeVisible();
     });
@@ -251,7 +294,10 @@ test.describe.serial('Transient Requests', () => {
     });
   });
 
-  test('Send transient HTTP request - verify response', async ({ page }) => {
+  test('Send transient HTTP request - verify response', async ({ page, installFakeClipboard }) => {
+    test.slow();
+    const clipboard = await installFakeClipboard(page);
+
     await test.step('Create transient HTTP request', async () => {
       await createTransientRequest(page, {
         requestType: 'HTTP'
@@ -265,11 +311,7 @@ test.describe.serial('Transient Requests', () => {
 
       // Copy response to clipboard and verify
       await clickResponseAction(page, 'response-copy-btn');
-      await expect(page.getByText('Response copied to clipboard')).toBeVisible({ timeout: 10000 }).catch(() => {});
-
-      await expect.poll(async () => await page.evaluate(() => navigator.clipboard.readText().catch(() => ''))).toBeTruthy();
-      const clipboardText = await page.evaluate(() => navigator.clipboard.readText());
-      expect(clipboardText).toBe('pong');
+      await expect.poll(() => clipboard.copiedText().catch(() => null)).toBe('pong');
     });
   });
 });

@@ -6,6 +6,7 @@ describe('transformRequestToSaveToFilesystem', () => {
       uid: 'test-uid-123',
       type: 'http-request',
       name: 'Test Request',
+      description: 'Request: #1',
       seq: 1,
       settings: {
         enableEncodeUrl: true
@@ -77,6 +78,7 @@ describe('transformRequestToSaveToFilesystem', () => {
     expect(result.uid).toBe(testItem.uid);
     expect(result.type).toBe(testItem.type);
     expect(result.name).toBe(testItem.name);
+    expect(result.description).toBe(testItem.description);
     expect(result.seq).toBe(testItem.seq);
     expect(result.settings).toEqual(testItem.settings);
 
@@ -125,6 +127,7 @@ describe('transformRequestToSaveToFilesystem', () => {
       uid: 'test-uid-456',
       type: 'http-request',
       name: 'Draft Request',
+      description: 'Original description',
       seq: 2,
       settings: {},
       tags: ['draft', 'wip'],
@@ -145,6 +148,7 @@ describe('transformRequestToSaveToFilesystem', () => {
         uid: 'draft-uid-789',
         type: 'http-request',
         name: 'Draft Request Modified',
+        description: 'Draft description',
         seq: 2,
         settings: { enableEncodeUrl: true },
         tags: ['draft', 'wip', 'modified'],
@@ -169,6 +173,7 @@ describe('transformRequestToSaveToFilesystem', () => {
     // Should use draft data when available
     expect(result.uid).toBe('draft-uid-789');
     expect(result.name).toBe('Draft Request Modified');
+    expect(result.description).toBe('Draft description');
     expect(result.settings).toEqual({ enableEncodeUrl: true });
 
     // Verify draft tags are preserved
@@ -212,5 +217,36 @@ describe('transformRequestToSaveToFilesystem', () => {
 
     // Verify tags are preserved for gRPC requests
     expect(result.tags).toEqual(['grpc', 'microservice']);
+  });
+
+  it('should preserve standalone app fields without requiring a request', () => {
+    const testItem = {
+      uid: 'app-uid-123',
+      type: 'app',
+      name: 'Status Dashboard',
+      description: 'Résumé: #1\nKeeps \'\'\'triple quotes\'\'\' and Unicode 東京',
+      seq: 4,
+      settings: {},
+      tags: ['app'],
+      request: null,
+      app: {
+        code: '<main>Status</main>'
+      }
+    };
+
+    expect(transformRequestToSaveToFilesystem(testItem)).toEqual({
+      uid: 'app-uid-123',
+      type: 'app',
+      name: 'Status Dashboard',
+      description: testItem.description,
+      seq: 4,
+      settings: {},
+      tags: ['app'],
+      examples: [],
+      request: null,
+      app: {
+        code: '<main>Status</main>'
+      }
+    });
   });
 });

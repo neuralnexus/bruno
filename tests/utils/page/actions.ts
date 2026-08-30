@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import { buildCommonLocators, buildScriptErrorLocators, buildGrpcCommonLocators, PresetRequestType } from './locators';
 import { waitForCollectionMount } from './mounting';
 import { buildPreferencesLocators, openPreferences, selectPreferencesTab } from './preferences';
+import { goToWorkspaceOverview, openWorkspaceMenu, selectWorkspace } from './title-bar';
 
 type SandboxMode = 'safe' | 'developer';
 
@@ -286,28 +287,25 @@ const createTransientRequest = async (
   options: CreateTransientRequestOptions = {}
 ) => {
   const { requestType = 'HTTP' } = options;
+  const timeout = 15_000;
 
   await test.step(`Create transient ${requestType} request`, async () => {
     // Find the + icon button (ActionIcon with aria-label="New Transient Request")
     const createButton = page.getByRole('button', { name: 'New Transient Request' });
-    await createButton.waitFor({ state: 'visible', timeout: 5000 });
+    await createButton.waitFor({ state: 'visible', timeout });
 
     // Click the + icon to open the dropdown
     await createButton.click({
       button: 'right'
     });
 
-    // Wait for dropdown to be visible
-    await page.locator('.dropdown-item').first().waitFor({ state: 'visible' });
+    const openMenu = page.locator('.tippy-box.dropdown:visible');
+    await expect(openMenu).toBeVisible({ timeout });
+    await openMenu.getByText(requestType, { exact: true }).click({ timeout });
 
-    // Select the request type from dropdown
-    // The dropdown items have both icon and label, we match by the label text
-    await page.locator('.dropdown-item').filter({ hasText: requestType }).click();
-
-    // Wait for the request tab to be active (transient requests show as "Untitled X")
-    await page.locator('.request-tab.active').waitFor({ state: 'visible' });
-    await expect(page.locator('.request-tab.active')).toContainText('Untitled');
-    await page.waitForTimeout(300);
+    await expect(buildCommonLocators(page).tabs.activeRequestTabName()).toContainText('Untitled', {
+      timeout
+    });
   });
 };
 
@@ -351,6 +349,21 @@ const setRequestTypePreset = async (page: Page, collectionName: string, requestT
   });
 };
 
+/** Read the editor and backing draft state for the active request URL. */
+const getActiveRequestUrlState = async (page: Page) => {
+  const editor = buildCommonLocators(page).request.activeUrlEditor();
+  await editor.waitFor({ state: 'visible' });
+  return editor.evaluate((element: any) => {
+    const item = element.CodeMirror.getOption('brunoVarInfo')?.item;
+    const activeItem = item?.draft || item;
+    return {
+      editorUrl: element.CodeMirror.getValue(),
+      requestName: activeItem?.name,
+      url: activeItem?.request?.url
+    };
+  });
+};
+
 /**
  * Fill the URL field in the currently active request
  * Works with HTTP, GraphQL, gRPC, and WebSocket requests
@@ -360,24 +373,11 @@ const setRequestTypePreset = async (page: Page, collectionName: string, requestT
  */
 const fillRequestUrl = async (page: Page, url: string) => {
   await test.step(`Fill request URL: ${url}`, async () => {
-    // HTTP/GraphQL requests use #request-url
-    // gRPC/WebSocket don't have a specific ID, so we need to find the CodeMirror in the active request pane
-    const httpGraphqlUrl = page.locator('#request-url .CodeMirror');
-    const grpcWsUrl = page.locator('.input-container .CodeMirror').first();
-
-    // Try HTTP/GraphQL selector first
-    const isHttpOrGraphql = await httpGraphqlUrl.isVisible().catch(() => false);
-
-    if (isHttpOrGraphql) {
-      await httpGraphqlUrl.click();
-      await page.locator('#request-url textarea').fill(url);
-    } else {
-      // Fall back to generic selector for gRPC/WebSocket
-      await grpcWsUrl.click();
-      await page.locator('.input-container textarea').first().fill(url);
-    }
-
-    await page.waitForTimeout(200);
+    const editor = buildCommonLocators(page).request.activeUrlEditor();
+    await expect(editor).toBeVisible();
+    await editor.evaluate((element: any, value: string) => element.CodeMirror.setValue(value), url);
+    await expect.poll(async () => (await getActiveRequestUrlState(page)).editorUrl).toBe(url);
+    await expect.poll(async () => (await getActiveRequestUrlState(page)).url).toBe(url);
   });
 };
 
@@ -490,13 +490,11 @@ const deleteRequest = async (page, requestName: string, collectionName: string) 
  */
 const deleteCollectionFromOverview = async (page: Page, collectionName: string) => {
   await test.step(`Delete collection "${collectionName}" from workspace overview`, async () => {
-    // Navigate to workspace overview
-    await page.locator('.home-button').click();
-    const overviewTab = page.locator('.request-tab').filter({ hasText: 'Overview' });
-    await overviewTab.click();
+    await goToWorkspaceOverview(page);
 
     // Find the collection card and open its menu
-    const collectionCard = page.locator('.collection-card').filter({ hasText: collectionName });
+    const locators = buildCommonLocators(page);
+    const collectionCard = locators.workspaceOverview.collectionCard(collectionName);
     await collectionCard.waitFor({ state: 'visible', timeout: 5000 });
     await collectionCard.locator('.collection-menu').click();
 
@@ -1624,6 +1622,11 @@ const buttonToMenuItemMap: Record<string, string> = {
 const clickResponseAction = async (page: Page, actionTestId: string) => {
   const actionButton = page.getByTestId(actionTestId).first();
   if (await actionButton.isVisible()) {
+    if (await actionButton.getAttribute('aria-disabled') !== null) {
+      await expect(actionButton).toHaveAttribute('aria-disabled', 'false', {
+        timeout: 15_000
+      });
+    }
     await actionButton.click();
   } else {
     // Open the menu dropdown (wait for response pane to fully render)
@@ -1634,7 +1637,13 @@ const clickResponseAction = async (page: Page, actionTestId: string) => {
     // Click the corresponding menu item
     const menuItemId = buttonToMenuItemMap[actionTestId];
     if (menuItemId) {
-      await page.locator(`[role="menuitem"][data-item-id="${menuItemId}"]`).click();
+      const menuItem = page.locator(`[role="menuitem"][data-item-id="${menuItemId}"]`);
+      if (await menuItem.getAttribute('aria-disabled') !== null) {
+        await expect(menuItem).toHaveAttribute('aria-disabled', 'false', {
+          timeout: 15_000
+        });
+      }
+      await menuItem.click();
     } else {
       throw new Error(`Unknown action testId: ${actionTestId}. Add mapping to buttonToMenuItemMap.`);
     }
@@ -1824,22 +1833,25 @@ const selectGrpcMethod = async (page: Page, methodName: string) => {
  */
 const closeAllTabs = async (page: Page) => {
   await test.step('Close all tabs', async () => {
-    // Find actual request tabs (those with .tab-method, not Overview/Environments)
-    const requestTabLabel = page.locator('.request-tab').filter({ has: page.locator('.tab-method') }).locator('.tab-label').first();
+    const saveTransientModal = page.getByTestId('save-transient-request-modal');
+    if (await saveTransientModal.isVisible({ timeout: 1000 }).catch(() => false)) {
+      await saveTransientModal.getByRole('button', { name: 'Cancel' }).click();
+      await expect(saveTransientModal).toBeHidden();
+    }
+
+    const { tabs } = buildCommonLocators(page);
+    const requestTabLabel = tabs.requestTabLabels().first();
     if (!(await requestTabLabel.isVisible().catch(() => false))) {
       return; // No request tabs to close
     }
 
-    // Right-click on the tab label to open context menu. Aim at its left edge
-    // on a short tab name the close-gradient overlay covers the label's centre.
-    await requestTabLabel.click({ button: 'right', position: { x: 5, y: 5 } });
-
-    // Wait for the dropdown menu to appear
-    const dropdown = page.locator('.tippy-box.dropdown');
-    await dropdown.waitFor({ state: 'visible', timeout: 5000 });
-
-    // Click "Close All" menu item
-    await dropdown.locator('[role="menuitem"][data-item-id="close-all"]').click();
+    const closeAllMenuItem = tabs.contextMenuItem('close-all');
+    await expect(async () => {
+      // Aim at the left edge: a short tab's close-gradient can cover its centre.
+      await requestTabLabel.click({ button: 'right', position: { x: 5, y: 5 } });
+      await expect(closeAllMenuItem).toBeVisible({ timeout: 1000 });
+    }).toPass({ timeout: 10000 });
+    await closeAllMenuItem.click();
 
     // Handle "Unsaved Transient Requests" modal if it appears
     const discardAllButton = page.getByRole('button', { name: 'Discard All' });
@@ -1847,7 +1859,6 @@ const closeAllTabs = async (page: Page) => {
       await discardAllButton.click();
     }
 
-    const saveTransientModal = page.getByTestId('save-transient-request-modal');
     if (await saveTransientModal.isVisible({ timeout: 1000 }).catch(() => false)) {
       await saveTransientModal.getByRole('button', { name: 'Cancel' }).click();
       await expect(saveTransientModal).toBeHidden();
@@ -1863,15 +1874,20 @@ const duplicateRequestTab = async (page: Page, requestName: string) => {
     const duplicateTabMenuItem = tabs.contextMenuItem('duplicate-tab');
     await duplicateTabMenuItem.waitFor({ state: 'visible' });
     await duplicateTabMenuItem.click();
-    await tabs.allRequestTabs().nth(initialTabCount).waitFor({ state: 'visible' });
+    const duplicateTab = tabs.allRequestTabs().nth(initialTabCount);
+    await duplicateTab.waitFor({ state: 'visible', timeout: 15000 });
+    await expect(duplicateTab).toHaveAttribute('aria-selected', 'true');
+    await expect(duplicateTab.getByTestId('request-tab-name')).toHaveText(/^(?!Temporary request$).+$/, {
+      timeout: 15000
+    });
   });
 };
 
 // Switch to an already-open request tab by its label (e.g. transient tabs are "Untitled N").
 const switchToOpenTab = async (page: Page, label: string) => {
   await test.step(`Switch to tab "${label}"`, async () => {
-    const tab = page.getByTestId('request-tab').filter({ has: page.getByText(label, { exact: true }) });
-    await tab.click();
+    const tab = buildCommonLocators(page).tabs.byLabel(label);
+    if ((await tab.getAttribute('aria-selected')) !== 'true') await tab.click();
     await expect(tab).toHaveAttribute('aria-selected', 'true');
   });
 };
@@ -1884,8 +1900,9 @@ const switchToOpenTab = async (page: Page, label: string) => {
  */
 const createWorkspace = async (page: Page, workspaceName: string) => {
   await test.step(`Create workspace "${workspaceName}"`, async () => {
-    await page.locator('.workspace-name-container').click();
-    await page.locator('.dropdown-item').filter({ hasText: 'Create workspace' }).click();
+    const locators = buildCommonLocators(page);
+    await openWorkspaceMenu(page);
+    await locators.dropdown.item('Create workspace').click();
 
     const renameInput = page.locator('.workspace-name-input');
     await expect(renameInput).toBeVisible({ timeout: 5000 });
@@ -1893,7 +1910,7 @@ const createWorkspace = async (page: Page, workspaceName: string) => {
     await renameInput.press('Enter');
 
     await expect(page.getByText('Workspace created!')).toBeVisible({ timeout: 10000 });
-    await expect(page.getByTestId('workspace-name')).toHaveText(workspaceName, { timeout: 5000 });
+    await expect(locators.titleBar.activeWorkspaceName()).toHaveText(workspaceName, { timeout: 5000 });
   });
 };
 
@@ -1904,11 +1921,7 @@ const createWorkspace = async (page: Page, workspaceName: string) => {
  * @returns void
  */
 const switchWorkspace = async (page: Page, workspaceName: string) => {
-  await test.step(`Switch to workspace "${workspaceName}"`, async () => {
-    await page.locator('.workspace-name-container').click();
-    await page.locator('.workspace-item, .dropdown-item').filter({ hasText: workspaceName }).click();
-    await expect(page.getByTestId('workspace-name')).toHaveText(workspaceName, { timeout: 5000 });
-  });
+  await selectWorkspace(page, workspaceName);
 };
 
 /**
@@ -2229,8 +2242,9 @@ const openWorkspaceFromDialog = async (app: any, page: any, targetPath: string) 
     targetPath
   );
 
-  await page.getByTestId('workspace-menu').click();
-  await page.locator('.dropdown-item').filter({ hasText: 'Open workspace' }).click();
+  const locators = buildCommonLocators(page);
+  await openWorkspaceMenu(page);
+  await locators.dropdown.item('Open workspace').click();
 };
 
 /**
@@ -2735,6 +2749,7 @@ export {
   createTransientRequest,
   createTransientRequestFromPreset,
   setRequestTypePreset,
+  getActiveRequestUrlState,
   fillRequestUrl,
   deleteRequest,
   deleteCollectionFromOverview,

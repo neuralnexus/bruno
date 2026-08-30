@@ -15,6 +15,7 @@ const {
   deserializeTab,
   hydrateSnapshotLookups,
   hydrateCollectionTabs,
+  hydrateTabs,
   isActiveTab,
   getActiveTabFromSnapshot,
   serializeTab,
@@ -1060,7 +1061,9 @@ describe('hydrateCollectionTabs', () => {
       true
     );
 
-    expect(dispatch).not.toHaveBeenCalled();
+    expect(restoreTabs).not.toHaveBeenCalled();
+    expect(dispatch).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'tabs/startTabHydration' }));
+    expect(dispatch).toHaveBeenNthCalledWith(2, expect.objectContaining({ type: 'tabs/cancelTabHydration' }));
   });
 
   it('restores empty tab state for shared collection workspace isolation', async () => {
@@ -1116,7 +1119,7 @@ describe('hydrateCollectionTabs', () => {
       true
     );
 
-    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(2);
     expect(restoreTabs).toHaveBeenCalledWith(expect.objectContaining({
       tabs: [],
       activeTab: null
@@ -1160,8 +1163,56 @@ describe('hydrateCollectionTabs', () => {
       true
     );
 
-    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(2);
     expect(restoreTabs).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restore an IPC snapshot after its hydration becomes stale', async () => {
+    let resolveSnapshot;
+    global.window.ipcRenderer.invoke.mockReturnValue(new Promise((resolve) => {
+      resolveSnapshot = resolve;
+    }));
+
+    let current = true;
+    const dispatch = jest.fn();
+    const restoreTabs = jest.fn((payload) => ({ type: 'tabs/restoreTabs', payload }));
+    const hydration = hydrateCollectionTabs(
+      { uid: 'collection-uid', pathname: '/collections/a' },
+      dispatch,
+      restoreTabs,
+      null,
+      null,
+      false,
+      () => current
+    );
+
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: 'tabs/startTabHydration' }));
+    current = false;
+    resolveSnapshot({
+      tabs: [{ type: 'variables', accessor: 'type', permanent: true }],
+      activeTab: { accessor: 'type', value: 'variables' }
+    });
+    await hydration;
+
+    expect(restoreTabs).not.toHaveBeenCalled();
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'tabs/cancelTabHydration' }));
+  });
+
+  it('propagates the current-switch predicate through bulk hydration', async () => {
+    const dispatch = jest.fn();
+    const restoreTabs = jest.fn();
+
+    await hydrateTabs(
+      [{ uid: 'collection-uid', pathname: '/collections/a' }],
+      dispatch,
+      restoreTabs,
+      null,
+      '/workspaces/a',
+      () => false
+    );
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(global.window.ipcRenderer.invoke).not.toHaveBeenCalled();
   });
 
   it('does not restore legacy v4 migration tabs from direct tab snapshots', async () => {

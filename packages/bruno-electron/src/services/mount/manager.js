@@ -5,6 +5,7 @@ const { FileIndex } = require('./file-index');
 const { buildTree } = require('./tree-builder');
 const { defaultClassify, uidForSeed } = require('../../utils/mount');
 const { getWsClient } = require('../../ipc/network/ws-event-handlers');
+const { createTransientDirectory, removeTransientDirectory } = require('../transient-storage');
 
 // cold start only — collection-watcher handles live changes and writes through to the cache
 
@@ -43,12 +44,14 @@ const hydrateEnvironments = (collectionPath, environments) => {
   }
 };
 
-const sendTree = async (collectionUid, collectionPath, tree, emit) => {
+const sendTree = async (collectionUid, collectionPath, tree, emit, isCurrent) => {
+  if (!isCurrent()) throw new Error('Collection mount was cancelled');
   if (tree.brunoConfig) {
     try {
       const { transformBrunoConfigAfterRead } = require('../../utils/transformBrunoConfig');
       const { setBrunoConfig } = require('../../store/bruno-config');
       const transformed = await transformBrunoConfigAfterRead(tree.brunoConfig, collectionPath);
+      if (!isCurrent()) throw new Error('Collection mount was cancelled');
       tree.brunoConfig = transformed;
       setBrunoConfig(collectionUid, transformed);
       emit.config(transformed);
@@ -56,67 +59,161 @@ const sendTree = async (collectionUid, collectionPath, tree, emit) => {
       console.error(`[mount:${collectionUid}] brunoConfig transform failed:`, err);
     }
   }
+  if (!isCurrent()) throw new Error('Collection mount was cancelled');
   hydrateEnvironments(collectionPath, tree.environments);
   emit.tree(tree);
 };
 
-const ensureTransientDirectory = () => {
-  const base = path.join(require('electron').app.getPath('userData'), 'tmp', 'transient');
-  if (!fs.existsSync(base)) fs.mkdirSync(base, { recursive: true });
-  return fs.mkdtempSync(path.join(base, 'bruno-'));
+const normalizeForComparison = (pathname) => (
+  process.platform === 'win32' ? pathname.toLowerCase() : pathname
+);
+
+const cleanupRequiredError = (message) => {
+  const error = new Error(message);
+  error.cleanupFailed = true;
+  return error;
 };
 
 class MountManager {
   #index = null;
   #mounts = new Map();
+  #backendToken = Object.freeze(Object.create(null));
 
-  async mount({ win, collectionPath, collectionUid, brunoConfig, emit }) {
+  get backendToken() {
+    return this.#backendToken;
+  }
+
+  async mount({
+    win,
+    collectionPath,
+    collectionUid,
+    brunoConfig,
+    emit,
+    workspacePathname = null,
+    reload = false
+  }) {
     collectionPath = path.resolve(collectionPath);
+    const existing = this.#mounts.get(collectionUid);
 
-    if (this.#mounts.has(collectionUid)) {
-      // renderer reload — pull fresh state from cache and re-emit
-      const existing = this.#mounts.get(collectionUid);
+    if (reload) {
+      if (!existing) {
+        const error = new Error('Mounted collection resources are unavailable');
+        error.backendResourcesUnavailable = true;
+        throw error;
+      }
+      if (existing.cleanupFailed) {
+        throw cleanupRequiredError('Previous collection mount cleanup must succeed before remounting');
+      }
+      if (existing.cancelled || existing.phase !== 'mounted') {
+        throw new Error('Collection mount is not ready to reload');
+      }
+      if (normalizeForComparison(existing.collectionPath) !== normalizeForComparison(collectionPath)) {
+        throw new Error('Collection reload path does not match its mounted resources');
+      }
       existing.win = win;
       existing.emit = emit;
-      existing.brunoConfig = brunoConfig || existing.brunoConfig;
+      if (brunoConfig !== undefined) existing.brunoConfig = brunoConfig;
+      if (workspacePathname !== null) existing.workspacePathname = workspacePathname;
       existing.state = this.#getIndex().entries(existing.collectionPath);
       await this.#emitTree(collectionUid, existing);
       return existing.tempDirectoryPath;
     }
 
-    const tempDirectoryPath = ensureTransientDirectory();
-    fs.writeFileSync(path.join(tempDirectoryPath, 'metadata.json'), JSON.stringify({ collectionPath }));
+    if (existing) {
+      if (existing.cleanupFailed) {
+        throw cleanupRequiredError('Previous collection mount cleanup must succeed before remounting');
+      }
+      throw cleanupRequiredError('Collection already has backend resources; reload must be explicit');
+    }
 
+    let finishMount;
     const entry = {
+      cancelled: false,
+      cleanupAttempt: null,
+      cleanupFailed: false,
+      mounting: true,
+      finished: new Promise((resolve) => {
+        finishMount = resolve;
+      }),
+      phase: 'mounting',
+      resources: {
+        root: false,
+        watcher: false
+      },
       state: new Map(),
       collectionPath,
-      tempDirectoryPath,
+      tempDirectoryPath: null,
       brunoConfig,
+      workspacePathname,
       win,
       emit
     };
     this.#mounts.set(collectionUid, entry);
+    const assertCurrentMount = () => {
+      if (entry.cancelled || this.#mounts.get(collectionUid) !== entry) {
+        throw new Error('Collection mount was cancelled');
+      }
+    };
 
-    entry.emit.loading(true);
+    let loadingStarted = false;
     try {
+      entry.tempDirectoryPath = createTransientDirectory('bruno-');
+      entry.resources.root = true;
+      fs.writeFileSync(
+        path.join(entry.tempDirectoryPath, 'metadata.json'),
+        JSON.stringify({ collectionPath })
+      );
+
+      loadingStarted = true;
+      entry.emit.loading(true);
       entry.state = this.#getIndex().entries(collectionPath);
       await this.#reconcile(entry);
+      assertCurrentMount();
       await this.#emitTree(collectionUid, entry);
+      assertCurrentMount();
 
       // skip the startup walk (already done) and stage live edits into the cache
       const collectionWatcher = require('../../app/collection-watcher');
+      entry.resources.watcher = true;
       collectionWatcher.addWatcher(entry.win, collectionPath, collectionUid, brunoConfig, false, false, {
         ignoreInitial: true,
-        fileIndex: this.#getIndex()
+        fileIndex: this.#getIndex(),
+        workspacePathname: entry.workspacePathname
       });
-      await collectionWatcher.addTempDirectoryWatcher(entry.win, tempDirectoryPath, collectionUid, collectionPath);
+      assertCurrentMount();
+      await collectionWatcher.addTempDirectoryWatcher(
+        entry.win,
+        entry.tempDirectoryPath,
+        collectionUid,
+        collectionPath
+      );
+      assertCurrentMount();
+      entry.phase = 'mounted';
     } catch (err) {
-      this.#mounts.delete(collectionUid);
-      throw err;
+      const mountError = err instanceof Error && Object.isExtensible(err)
+        ? err
+        : new Error(err?.message || String(err), { cause: err });
+      entry.cancelled = true;
+      entry.phase = 'unmounting';
+      try {
+        await this.#cleanupEntry(collectionUid, entry);
+      } catch (cleanupError) {
+        mountError.cleanupFailed = true;
+        mountError.cleanupError = cleanupError;
+      }
+      throw mountError;
     } finally {
-      entry.emit.loading(false);
+      entry.mounting = false;
+      finishMount();
+      if (loadingStarted) {
+        try {
+          entry.emit.loading(false);
+        } catch (error) {
+          console.error(`[mount:${collectionUid}] loading state emit failed:`, error);
+        }
+      }
     }
-    return tempDirectoryPath;
+    return entry.tempDirectoryPath;
   }
 
   async unmount(collectionUid) {
@@ -125,22 +222,49 @@ class MountManager {
     } catch (_) {}
 
     const entry = this.#mounts.get(collectionUid);
-    if (!entry) return;
-    this.#mounts.delete(collectionUid);
-    const collectionWatcher = require('../../app/collection-watcher');
+    if (!entry) return false;
+    entry.cancelled = true;
+    entry.phase = 'unmounting';
+    const wasMounting = entry.mounting;
+    let cleanupError;
     try {
-      collectionWatcher.removeWatcher(entry.collectionPath, entry.win, collectionUid);
-    } catch (_) {}
+      await this.#cleanupEntry(collectionUid, entry, true);
+    } catch (error) {
+      cleanupError = error;
+    }
+    if (wasMounting) {
+      await entry.finished;
+    }
+    if (cleanupError) throw cleanupError;
+    return true;
   }
 
   async shutdown() {
-    await Promise.all(
-      Array.from(this.#mounts.keys()).map((uid) => this.unmount(uid).catch(() => {}))
+    const errors = [];
+    const unmountResults = await Promise.allSettled(
+      Array.from(this.#mounts.keys()).map((uid) => this.unmount(uid))
     );
-    await destroyPool().catch(() => {});
+    errors.push(...unmountResults
+      .filter((result) => result.status === 'rejected')
+      .map((result) => result.reason));
+
+    try {
+      await destroyPool();
+    } catch (error) {
+      errors.push(error);
+    }
+
     if (this.#index) {
-      this.#index.close();
-      this.#index = null;
+      try {
+        await this.#index.close();
+        this.#index = null;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    if (errors.length > 0) {
+      throw new AggregateError(errors, 'Failed to shut down collection mount manager');
     }
   }
 
@@ -159,6 +283,60 @@ class MountManager {
 
   clearCollectionIndex(collectionPath) {
     this.#getIndex().clearCollection(path.resolve(collectionPath));
+  }
+
+  #cleanupEntry(collectionUid, entry, retry = false) {
+    const previousAttempt = entry.cleanupAttempt;
+    if (previousAttempt && (!previousAttempt.settled || !previousAttempt.failed || !retry)) {
+      return previousAttempt.promise;
+    }
+
+    const attempt = {
+      failed: false,
+      promise: null,
+      settled: false
+    };
+    attempt.promise = (async () => {
+      const errors = [];
+      if (entry.resources.watcher) {
+        try {
+          const collectionWatcher = require('../../app/collection-watcher');
+          await collectionWatcher.removeWatcher(entry.collectionPath, entry.win, collectionUid);
+          entry.resources.watcher = false;
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (entry.resources.root) {
+        try {
+          await removeTransientDirectory(entry.tempDirectoryPath);
+          entry.resources.root = false;
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (errors.length > 0) {
+        entry.cleanupFailed = true;
+        entry.phase = 'cleanup-failed';
+        throw errors.length === 1
+          ? errors[0]
+          : new AggregateError(errors, `Failed to clean up collection mount ${collectionUid}`);
+      }
+
+      entry.cleanupFailed = false;
+      entry.phase = 'detached';
+      if (this.#mounts.get(collectionUid) === entry) {
+        this.#mounts.delete(collectionUid);
+      }
+    })().catch((error) => {
+      attempt.failed = true;
+      throw error;
+    }).finally(() => {
+      attempt.settled = true;
+    });
+    entry.cleanupAttempt = attempt;
+    return attempt.promise;
   }
 
   async #reconcile(entry) {
@@ -226,7 +404,11 @@ class MountManager {
       uidFor: getRequestUid,
       exampleUidFor: getExampleUid
     });
-    await sendTree(collectionUid, entry.collectionPath, tree, entry.emit);
+    await sendTree(collectionUid, entry.collectionPath, tree, entry.emit, () => (
+      !entry.cancelled
+      && ['mounting', 'mounted'].includes(entry.phase)
+      && this.#mounts.get(collectionUid) === entry
+    ));
   }
 
   #getIndex() {

@@ -1,11 +1,12 @@
 info:
-  name: Tenant Lookup
+  name: HTTP Lookup
   type: http
   seq: 1
 
 http:
   method: GET
   url: http://localhost:8081/headers
+  auth: inherit
   headers:
     - name: x-request-copy
       value: retained

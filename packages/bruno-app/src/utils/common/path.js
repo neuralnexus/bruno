@@ -1,5 +1,6 @@
 import platform from 'platform';
 import path from 'path';
+import { normalizePathForUid } from '@usebruno/common/utils';
 
 const isWindowsOS = () => {
   const os = platform.os;
@@ -218,6 +219,42 @@ const normalizePath = (p) => {
   return p.replace(/\\/g, '/').replace(/\/+$/, '');
 };
 
+// Filesystem identities need to be host-independent because persisted Windows
+// paths can be compared while the renderer is running on another platform.
+const getFileSystemPathKey = (pathname) => {
+  if (typeof pathname !== 'string' || !pathname) return '';
+
+  try {
+    return normalizePathForUid(pathname);
+  } catch {
+    return '';
+  }
+};
+
+const areFileSystemPathsEqual = (left, right) => {
+  if (left === right && typeof left === 'string' && left.length > 0) return true;
+  const leftKey = getFileSystemPathKey(left);
+  return Boolean(leftKey && leftKey === getFileSystemPathKey(right));
+};
+
+const isPathWithinBasePath = (basePath, targetPath) => {
+  if (!basePath || !targetPath) return false;
+
+  try {
+    const relativePath = brunoPath.relative(
+      brunoPath.resolve(basePath),
+      brunoPath.resolve(targetPath)
+    );
+    return relativePath === '' || (
+      relativePath !== '..'
+      && !relativePath.startsWith(`..${brunoPath.sep}`)
+      && !brunoPath.isAbsolute(relativePath)
+    );
+  } catch {
+    return false;
+  }
+};
+
 // Returns true when `targetPath` is located outside `basePath`.
 const isPathExternalToBasePath = (basePath, targetPath) => {
   if (!basePath || !targetPath) return false;
@@ -225,4 +262,14 @@ const isPathExternalToBasePath = (basePath, targetPath) => {
 };
 
 export default brunoPath;
-export { getRelativePath, getBasename, getAbsoluteFilePath, getRelativePathWithinBasePath, normalizePath, isPathExternalToBasePath };
+export {
+  getRelativePath,
+  getBasename,
+  getAbsoluteFilePath,
+  getRelativePathWithinBasePath,
+  normalizePath,
+  getFileSystemPathKey,
+  areFileSystemPathsEqual,
+  isPathWithinBasePath,
+  isPathExternalToBasePath
+};

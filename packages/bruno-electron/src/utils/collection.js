@@ -667,23 +667,31 @@ const transformRequestToSaveToFilesystem = (item) => {
     uid: _item.uid,
     type: _item.type,
     name: _item.name,
+    ...(_item.description !== undefined ? { description: _item.description } : {}),
     seq: _item.seq,
     settings: _item.settings,
     tags: _item.tags,
-    examples: _item.examples || [],
-    request: {
-      method: _item.request.method,
-      url: _item.request.url,
-      params: [],
-      headers: [],
-      auth: _item.request.auth,
-      body: _item.request.body,
-      script: _item.request.script,
-      vars: _item.request.vars,
-      assertions: _item.request.assertions,
-      tests: _item.request.tests,
-      docs: _item.request.docs
-    }
+    examples: _item.examples || []
+  };
+
+  if (_item.type === 'app') {
+    itemToSave.app = _item.app;
+    itemToSave.request = null;
+    return itemToSave;
+  }
+
+  itemToSave.request = {
+    method: _item.request.method,
+    url: _item.request.url,
+    params: [],
+    headers: [],
+    auth: _item.request.auth,
+    body: _item.request.body,
+    script: _item.request.script,
+    vars: _item.request.vars,
+    assertions: _item.request.assertions,
+    tests: _item.request.tests,
+    docs: _item.request.docs
   };
 
   if (_item.type === 'grpc-request') {

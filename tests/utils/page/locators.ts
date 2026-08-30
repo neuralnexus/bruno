@@ -19,6 +19,7 @@ import { buildTimelineHeaderLocators } from './timeline-headers';
 import { buildDevToolsLocators } from './devtools-console';
 import { buildVariablesTabLocators } from './variables-tab';
 import { buildWorkspaceOverviewLocators } from './workspace/workspace-overview';
+import { buildTitleBarLocators } from './title-bar';
 
 export type PresetRequestType = 'http' | 'graphql' | 'grpc' | 'ws';
 
@@ -42,6 +43,7 @@ export const buildCommonLocators = (page: Page) => ({
   settingsSaveButton: () => page.getByRole('button', { name: 'Save' }),
   openPreferences: () => page.getByRole('button', { name: 'Open Preferences' }),
   sidebar: buildSidebarLocators(page),
+  titleBar: buildTitleBarLocators(page),
   workspaceOverview: buildWorkspaceOverviewLocators(page),
   deleteCollectionItemModal: buildDeleteCollectionItemModalLocators(page),
   migrateToYml: buildMigrateToYmlLocators(page),
@@ -62,7 +64,11 @@ export const buildCommonLocators = (page: Page) => ({
     tippyItem: (text: string) => page.locator('.tippy-box .dropdown-item').filter({ hasText: text })
   },
   tabs: {
-    allRequestTabs: () => page.locator('.request-tab'),
+    allRequestTabs: () => page.getByTestId('request-tab'),
+    requestTabLabels: () => page.getByTestId('request-tab-label'),
+    byLabel: (label: string) => page.getByTestId('request-tab').filter({
+      has: page.getByText(label, { exact: true })
+    }),
     requestTab: (requestName: string) => page.locator('.request-tab .tab-label').filter({ hasText: requestName }),
     requestTabByName: (requestName: string) => page.getByTestId('request-tab').filter({ has: page.getByTestId('request-tab-name').getByText(requestName, { exact: true }) }),
     requestTabLabelByName: (requestName: string) => page.getByTestId('request-tab').filter({ has: page.getByTestId('request-tab-name').getByText(requestName, { exact: true }) }).getByTestId('request-tab-label'),
@@ -70,7 +76,9 @@ export const buildCommonLocators = (page: Page) => ({
     folderTab: (folderName: string) => page.locator('.request-tab .tab-label').filter({ hasText: folderName }),
     collectionSettingsTab: () =>
       page.locator('.request-tab').filter({ has: page.locator('.tab-label', { hasText: 'Collection' }) }),
-    activeRequestTab: () => page.locator('.request-tab.active'),
+    activeRequestTab: () => page.locator('[data-testid="request-tab"][aria-selected="true"]'),
+    activeRequestTabName: () =>
+      page.locator('[data-testid="request-tab"][aria-selected="true"]').getByTestId('request-tab-name'),
     activeRequestTabMethod: () => page.locator('.request-tab.active .tab-method'),
     closeTab: (requestName: string) => page.locator('.request-tab').filter({ hasText: requestName }).getByTestId('request-tab-close-icon'),
     draftIndicator: () => page.locator('.request-tab.active .has-changes-icon'),

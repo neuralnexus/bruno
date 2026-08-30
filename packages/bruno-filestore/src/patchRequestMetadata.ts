@@ -41,7 +41,9 @@ const patchYmlRequestMetadata = (content: string, metadata: RequestMetadata): st
   if (infoNode.anchor || nameNode.anchor || seqNode?.anchor) {
     throw new Error('Anchored request metadata cannot be updated without changing aliased values');
   }
-  if (nameNode.tag || seqNode?.tag) {
+  const nameHasUnsafeTag = nameNode.tag && nameNode.tag !== 'tag:yaml.org,2002:str';
+  const seqHasUnsafeTag = seqNode?.tag && seqNode.tag !== 'tag:yaml.org,2002:int';
+  if (nameHasUnsafeTag || seqHasUnsafeTag) {
     throw new Error('Tagged request metadata cannot be updated safely');
   }
 
@@ -52,8 +54,10 @@ const patchYmlRequestMetadata = (content: string, metadata: RequestMetadata): st
     const blockHeaderComment = /^[>|]/.test(firstLine)
       ? firstLine.match(/[\t ]+#[^\r\n]*$/)?.[0] || ''
       : '';
-    const leadingSpace = range[0] === range[1] && content[range[0] - 1] === ':' ? ' ' : '';
-    return leadingSpace + value + blockHeaderComment + trailingLineBreak;
+    const previousCharacter = content[range[0] - 1] || '';
+    const leadingSpace = range[0] === range[1] && !/\s/.test(previousCharacter) ? ' ' : '';
+    const trailingSpace = range[0] === range[1] && content[range[1]] === '#' ? ' ' : '';
+    return leadingSpace + value + trailingSpace + blockHeaderComment + trailingLineBreak;
   };
 
   const replacements: Replacement[] = [

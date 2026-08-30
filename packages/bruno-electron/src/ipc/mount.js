@@ -1,5 +1,11 @@
 const { ipcMain, BrowserWindow } = require('electron');
 const { MountManager } = require('../services/mount');
+const {
+  beginCollectionMount,
+  completeCollectionMount,
+  failCollectionMount,
+  waitForCollectionOperations
+} = require('../services/collection-session-registry');
 
 const manager = new MountManager();
 
@@ -13,7 +19,7 @@ const registerMountIpc = () => {
 
   ipcMain.handle(
     'renderer:mount-collection-v2',
-    async (event, { collectionUid, collectionPathname, brunoConfig }) => {
+    async (event, { collectionUid, collectionPathname, brunoConfig, workspacePathname }) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       const send = (channel, payload) => {
         if (!win || win.isDestroyed?.()) return;
@@ -24,7 +30,46 @@ const registerMountIpc = () => {
         loading: (isLoading) => send('main:collection-loading-state-updated-v2', { collectionUid, isLoading }),
         config: (brunoConfig) => send('main:bruno-config-update-v2', { collectionUid, brunoConfig })
       };
-      return manager.mount({ win, collectionPath: collectionPathname, collectionUid, brunoConfig, emit });
+      const mount = beginCollectionMount(collectionPathname, collectionUid, manager.backendToken);
+      let managerMounted = false;
+      try {
+        if (!mount.reload) {
+          await waitForCollectionOperations(mount);
+        }
+        if (mount.backendSwitch) {
+          try {
+            const collectionWatcher = require('../app/collection-watcher');
+            await collectionWatcher.removeWatcher(collectionPathname, win, collectionUid);
+          } catch (error) {
+            const cleanupError = new Error(error?.message || String(error), { cause: error });
+            cleanupError.cleanupFailed = true;
+            throw cleanupError;
+          }
+        }
+        const transientDirectory = await manager.mount({
+          win,
+          collectionPath: collectionPathname,
+          collectionUid,
+          brunoConfig,
+          emit,
+          workspacePathname,
+          reload: mount.reload
+        });
+        managerMounted = true;
+        completeCollectionMount(mount);
+        return transientDirectory;
+      } catch (error) {
+        let cleanupFailed = Boolean(error?.cleanupFailed || error?.backendResourcesUnavailable);
+        if (managerMounted && !mount.reload) {
+          try {
+            await manager.unmount(collectionUid);
+          } catch (_) {
+            cleanupFailed = true;
+          }
+        }
+        failCollectionMount(mount, cleanupFailed);
+        throw error;
+      }
     }
   );
 };

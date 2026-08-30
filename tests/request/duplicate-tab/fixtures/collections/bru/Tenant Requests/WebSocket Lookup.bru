@@ -1,0 +1,21 @@
+meta {
+  name: WebSocket Lookup
+  type: ws
+  seq: 4
+}
+
+ws {
+  url: ws://localhost:8081
+  body: ws
+  auth: inherit
+}
+
+body:ws {
+  name: message 1
+  type: json
+  content: '''
+    {
+      "action": "lookup"
+    }
+  '''
+}

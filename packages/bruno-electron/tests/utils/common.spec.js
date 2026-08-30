@@ -1,5 +1,33 @@
-const { flattenDataForDotNotation, parseDataFromRequest } = require('../../src/utils/common');
+const {
+  flattenDataForDotNotation,
+  generateCollectionUid,
+  generateUidBasedOnHash,
+  parseDataFromRequest
+} = require('../../src/utils/common');
+const { generatePathUid } = require('@usebruno/common').utils;
 const FormData = require('form-data');
+
+describe('utils: path UIDs', () => {
+  test.each([
+    ['/Users/example/workspace/environments/dev.bru', 'r1gqsy000000000000000'],
+    ['/Users/example/workspace', 'apl77e000000000000000'],
+    ['/Users/example/openapi.yaml', '17x4tmo00000000000000'],
+    ['/Users/example/collection/request.bru', 'q0ecsw000000000000000']
+  ])('preserves the legacy generic UID for %s', (pathname, expected) => {
+    expect(generateUidBasedOnHash(pathname)).toBe(expected);
+  });
+
+  test('uses the shared collision-resistant scheme only for collections', () => {
+    const first = '/collections/Aa';
+    const second = '/collections/BB';
+    const fixture = '/Users/example/collections/demo';
+
+    expect(generateUidBasedOnHash(first)).toBe(generateUidBasedOnHash(second));
+    expect(generateCollectionUid(first)).not.toBe(generateCollectionUid(second));
+    expect(generateCollectionUid(fixture)).toBe('C0ttOVb88D71KHVyz2RxX');
+    expect(generateCollectionUid(fixture)).toBe(generatePathUid(fixture));
+  });
+});
 
 describe('utils: flattenDataForDotNotation', () => {
   test('Flatten a simple object with dot notation', () => {

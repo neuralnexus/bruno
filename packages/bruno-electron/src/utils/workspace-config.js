@@ -1,9 +1,11 @@
 const fs = require('fs');
 const path = require('path');
+const { createHash, randomUUID } = require('crypto');
 const yaml = require('js-yaml');
 const { writeFile, validateName, isValidCollectionDirectory } = require('./filesystem');
 const { generateUidBasedOnHash } = require('./common');
 const { withLock, getWorkspaceLockKey } = require('./workspace-lock');
+const { syncDirectory } = require('./directory-sync');
 
 // Normalize Windows backslash paths to forward slashes for cross-platform compatibility.
 const posixifyPath = (p) => (p ? p.replace(/\\/g, '/') : p);
@@ -12,6 +14,8 @@ const WORKSPACE_TYPE = 'workspace';
 const OPENCOLLECTION_VERSION = '1.0.0';
 const GITIGNORE_MANAGED_BLOCK_START = '# Bruno managed collection remotes';
 const GITIGNORE_MANAGED_BLOCK_END = '# End Bruno managed collection remotes';
+const WORKSPACE_RENAME_RETRY_CODES = new Set(['EACCES', 'EBUSY', 'EPERM']);
+const WORKSPACE_RENAME_MAX_ATTEMPTS = 5;
 
 const quoteYamlValue = (value) => {
   if (typeof value !== 'string') {
@@ -26,31 +30,224 @@ const quoteYamlValue = (value) => {
   return `"${escaped}"`;
 };
 
-const writeWorkspaceFileAtomic = async (workspacePath, content) => {
+const getWorkspaceConfigRevision = (content) => createHash('sha256').update(content).digest('hex');
+
+const observeWorkspaceConfig = (options, workspacePath, content) => {
+  const observer = options?.observeWorkspaceFile;
+  if (!observer) return;
+  if (typeof observer !== 'function') throw new Error('Workspace config observer must be a function');
+  const result = observer(workspacePath, content);
+  if (result && typeof result.then === 'function') {
+    throw new Error('Workspace config observer must complete synchronously');
+  }
+};
+
+const wait = (delay) => new Promise((resolve) => setTimeout(resolve, delay));
+
+const renameWorkspaceFileWithRetry = async (source, destination) => {
+  for (let attempt = 1; attempt <= WORKSPACE_RENAME_MAX_ATTEMPTS; attempt++) {
+    try {
+      await fs.promises.rename(source, destination);
+      return;
+    } catch (error) {
+      if (!WORKSPACE_RENAME_RETRY_CODES.has(error.code) || attempt === WORKSPACE_RENAME_MAX_ATTEMPTS) {
+        throw error;
+      }
+      await wait(10 * (2 ** (attempt - 1)));
+    }
+  }
+};
+
+const sameWorkspaceFileSnapshot = (left, right) => Boolean(
+  left
+  && right
+  && left.dev === right.dev
+  && left.ino === right.ino
+  && left.birthtimeNs === right.birthtimeNs
+  && left.ctimeNs === right.ctimeNs
+  && left.mtimeNs === right.mtimeNs
+  && left.size === right.size
+);
+
+const workspaceRevisionChangedError = () => {
+  const error = new Error('Workspace configuration changed during collection removal');
+  error.code = 'WORKSPACE_CONFIG_REVISION_CHANGED';
+  return error;
+};
+
+const readWorkspaceFileMetadata = async (workspaceFilePath) => {
+  try {
+    const stats = await fs.promises.lstat(workspaceFilePath, { bigint: true });
+    if (!stats.isFile() || stats.isSymbolicLink()) {
+      throw new Error('workspace.yml must be a regular file');
+    }
+    return {
+      snapshot: {
+        dev: stats.dev,
+        ino: stats.ino,
+        birthtimeNs: stats.birthtimeNs,
+        ctimeNs: stats.ctimeNs,
+        mtimeNs: stats.mtimeNs,
+        size: stats.size
+      },
+      mode: Number(stats.mode & 0o777n),
+      uid: Number(stats.uid),
+      gid: Number(stats.gid)
+    };
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+};
+
+const assertWorkspaceFileSnapshot = async (workspaceFilePath, metadata) => {
+  if (!metadata) {
+    try {
+      await fs.promises.lstat(workspaceFilePath);
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    throw workspaceRevisionChangedError();
+  }
+  const current = await fs.promises.lstat(workspaceFilePath, { bigint: true });
+  const snapshot = {
+    dev: current.dev,
+    ino: current.ino,
+    birthtimeNs: current.birthtimeNs,
+    ctimeNs: current.ctimeNs,
+    mtimeNs: current.mtimeNs,
+    size: current.size
+  };
+  if (!current.isFile() || current.isSymbolicLink() || !sameWorkspaceFileSnapshot(snapshot, metadata.snapshot)) {
+    throw workspaceRevisionChangedError();
+  }
+};
+
+const openUniqueWorkspaceTempFile = async (workspacePath, workspaceFilePath, metadata) => {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const tempFilePath = path.join(workspacePath, `.workspace.yml.${randomUUID()}.tmp`);
+    let copiedTempSnapshot = null;
+    try {
+      if (process.platform === 'win32' && metadata) {
+        // CopyFile preserves the existing Windows security descriptor. Creating a
+        // fresh inherited file here could silently broaden workspace.yml access.
+        await fs.promises.copyFile(workspaceFilePath, tempFilePath, fs.constants.COPYFILE_EXCL);
+        const copiedStats = await fs.promises.lstat(tempFilePath, { bigint: true });
+        copiedTempSnapshot = {
+          dev: copiedStats.dev,
+          ino: copiedStats.ino,
+          birthtimeNs: copiedStats.birthtimeNs,
+          ctimeNs: copiedStats.ctimeNs,
+          mtimeNs: copiedStats.mtimeNs,
+          size: copiedStats.size
+        };
+        await assertWorkspaceFileSnapshot(workspaceFilePath, metadata);
+        const handle = await fs.promises.open(tempFilePath, 'r+');
+        return { handle, tempFilePath };
+      }
+      const handle = await fs.promises.open(tempFilePath, 'wx', 0o600);
+      return { handle, tempFilePath };
+    } catch (error) {
+      if (copiedTempSnapshot) {
+        const currentStats = await fs.promises.lstat(tempFilePath, { bigint: true }).catch((cleanupError) => {
+          if (cleanupError.code === 'ENOENT') return null;
+          throw cleanupError;
+        });
+        if (currentStats) {
+          const currentSnapshot = {
+            dev: currentStats.dev,
+            ino: currentStats.ino,
+            birthtimeNs: currentStats.birthtimeNs,
+            ctimeNs: currentStats.ctimeNs,
+            mtimeNs: currentStats.mtimeNs,
+            size: currentStats.size
+          };
+          if (!sameWorkspaceFileSnapshot(currentSnapshot, copiedTempSnapshot)) throw error;
+          await fs.promises.unlink(tempFilePath);
+        }
+      }
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  throw new Error('Unable to create a unique workspace.yml temporary file');
+};
+
+const applyWorkspaceFileMetadata = async (handle, metadata) => {
+  const mode = metadata?.mode ?? (0o666 & ~process.umask());
+  if (process.platform !== 'win32' && metadata) {
+    try {
+      await handle.chown(metadata.uid, metadata.gid);
+    } catch (error) {
+      const current = await handle.stat();
+      if (current.uid !== metadata.uid || current.gid !== metadata.gid) throw error;
+    }
+  }
+  await handle.chmod(mode);
+};
+
+const writeWorkspaceFileAtomic = async (workspacePath, content, options = {}) => {
   const workspaceFilePath = path.join(workspacePath, 'workspace.yml');
-  await writeFile(workspaceFilePath, content);
+  let tempFilePath;
+  let tempHandle;
+  let tempExists = false;
+  let failure;
+  let replacementCommitted = false;
+  let parentSynced = false;
 
-  // Previous atomic write implementation commented out due to permission issues on Linux
-  // when temp directory is on a different filesystem (cross-device link error)
+  try {
+    const workspaceFileMetadata = await readWorkspaceFileMetadata(workspaceFilePath);
+    const tempFile = await openUniqueWorkspaceTempFile(
+      workspacePath,
+      workspaceFilePath,
+      workspaceFileMetadata
+    );
+    tempFilePath = tempFile.tempFilePath;
+    tempHandle = tempFile.handle;
+    tempExists = true;
 
-  // const tempFilePath = path.join(os.tmpdir(), `workspace-${Date.now()}-${crypto.randomBytes(16).toString('hex')}.yml`);
+    await tempHandle.truncate(0);
+    await tempHandle.writeFile(content, { encoding: 'utf8' });
+    await applyWorkspaceFileMetadata(tempHandle, workspaceFileMetadata);
+    await tempHandle.sync();
+    await tempHandle.close();
+    tempHandle = null;
 
-  // try {
-  //   await writeFile(tempFilePath, content);
+    await assertWorkspaceFileSnapshot(workspaceFilePath, workspaceFileMetadata);
+    await renameWorkspaceFileWithRetry(tempFilePath, workspaceFilePath);
+    tempExists = false;
+    replacementCommitted = true;
+    await syncDirectory(workspacePath);
+    parentSynced = true;
+    observeWorkspaceConfig(options, workspacePath, content);
+  } catch (error) {
+    if (replacementCommitted && !parentSynced) error.workspaceConfigDurabilityPending = true;
+    failure = error;
+  }
 
-  //   if (fs.existsSync(workspaceFilePath)) {
-  //     fs.unlinkSync(workspaceFilePath);
-  //   }
+  const cleanupErrors = [];
+  if (tempHandle) {
+    try {
+      await tempHandle.close();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+  }
+  if (tempExists) {
+    try {
+      await fs.promises.unlink(tempFilePath);
+    } catch (error) {
+      if (error.code !== 'ENOENT') cleanupErrors.push(error);
+    }
+  }
 
-  //   fs.renameSync(tempFilePath, workspaceFilePath);
-  // } catch (error) {
-  //   if (fs.existsSync(tempFilePath)) {
-  //     try {
-  //       fs.unlinkSync(tempFilePath);
-  //     } catch (_) {}
-  //   }
-  //   throw error;
-  // }
+  if (failure && cleanupErrors.length > 0) {
+    throw new AggregateError([failure, ...cleanupErrors], 'Writing workspace.yml failed and its temporary file could not be cleaned up');
+  }
+  if (failure) throw failure;
+  if (cleanupErrors.length > 0) {
+    throw new AggregateError(cleanupErrors, 'workspace.yml was written but temporary file cleanup failed');
+  }
 };
 
 const isValidCollectionEntry = (collection) => {
@@ -216,7 +413,7 @@ const normalizeWorkspaceConfig = (config) => {
   };
 };
 
-const readWorkspaceConfig = (workspacePath) => {
+const readWorkspaceConfigSnapshot = (workspacePath, options = {}) => {
   const workspaceFilePath = path.join(workspacePath, 'workspace.yml');
 
   if (!fs.existsSync(workspaceFilePath)) {
@@ -230,8 +427,16 @@ const readWorkspaceConfig = (workspacePath) => {
     throw new Error('Invalid workspace: workspace.yml is malformed');
   }
 
-  return normalizeWorkspaceConfig(workspaceConfig);
+  const config = normalizeWorkspaceConfig(workspaceConfig);
+  observeWorkspaceConfig(options, workspacePath, yamlContent);
+  return {
+    config,
+    content: yamlContent,
+    revision: getWorkspaceConfigRevision(yamlContent)
+  };
 };
+
+const readWorkspaceConfig = (workspacePath, options = {}) => readWorkspaceConfigSnapshot(workspacePath, options).config;
 
 const generateYamlContent = (config) => {
   const yamlLines = [];
@@ -286,10 +491,54 @@ const generateYamlContent = (config) => {
   return yamlLines.join('\n');
 };
 
-const writeWorkspaceConfig = async (workspacePath, config) => {
+const writeWorkspaceConfig = async (workspacePath, config, options = {}) => {
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
+  });
+};
+
+const withWorkspaceConfigTransaction = async (workspacePath, callback, options = {}) => {
+  if (typeof callback !== 'function') {
+    throw new Error('Workspace config transaction callback is required');
+  }
+
+  return withLock(getWorkspaceLockKey(workspacePath), async () => {
+    const initialSnapshot = readWorkspaceConfigSnapshot(workspacePath, options);
+    let currentRevision = initialSnapshot.revision;
+
+    const readSnapshot = () => readWorkspaceConfigSnapshot(workspacePath, options);
+    const assertRevision = (expectedRevision = currentRevision) => {
+      const snapshot = readSnapshot();
+      if (snapshot.revision !== expectedRevision) throw workspaceRevisionChangedError();
+      currentRevision = snapshot.revision;
+      return snapshot;
+    };
+    const writeContent = async (content, expectedRevision = currentRevision) => {
+      assertRevision(expectedRevision);
+      await writeWorkspaceFileAtomic(workspacePath, content, options);
+      currentRevision = getWorkspaceConfigRevision(content);
+      return {
+        content,
+        revision: currentRevision
+      };
+    };
+    const writeConfig = async (config, expectedRevision = currentRevision) => {
+      const content = generateYamlContent(config);
+      const written = await writeContent(content, expectedRevision);
+      return {
+        ...written,
+        config
+      };
+    };
+
+    return callback({
+      initialSnapshot,
+      readSnapshot,
+      assertRevision,
+      writeConfig,
+      writeContent
+    });
   });
 };
 
@@ -311,36 +560,36 @@ const validateWorkspaceConfig = (config) => {
   return true;
 };
 
-const updateWorkspaceName = async (workspacePath, newName) => {
+const updateWorkspaceName = async (workspacePath, newName, options = {}) => {
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
     config.name = newName;
     if (config.info) {
       config.info.name = newName;
     }
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
     return config;
   });
 };
 
-const updateWorkspaceDocs = async (workspacePath, docs) => {
+const updateWorkspaceDocs = async (workspacePath, docs, options = {}) => {
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
     config.docs = docs;
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
     return docs;
   });
 };
 
-const addCollectionToWorkspace = async (workspacePath, collection) => {
+const addCollectionToWorkspace = async (workspacePath, collection, options = {}) => {
   if (!isValidCollectionEntry(collection)) {
     throw new Error('Invalid collection: name and path are required');
   }
 
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
 
     if (!config.collections) {
       config.collections = [];
@@ -364,7 +613,7 @@ const addCollectionToWorkspace = async (workspacePath, collection) => {
     }
 
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
     return config.collections;
   });
 };
@@ -440,14 +689,14 @@ const removeCollectionFromWorkspaceGitignore = async (workspacePath, collectionP
   await writeFile(gitignorePath, filtered.join('\n'));
 };
 
-const setCollectionGitRemote = async (workspacePath, collectionPath, remoteUrl) => {
+const setCollectionGitRemote = async (workspacePath, collectionPath, remoteUrl, options = {}) => {
   if (typeof remoteUrl !== 'string' || remoteUrl.trim() === '') {
     throw new Error('A non-empty Git remote URL is required');
   }
   const trimmedUrl = remoteUrl.trim();
 
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
     const target = path.normalize(collectionPath);
     let matched = false;
 
@@ -461,15 +710,15 @@ const setCollectionGitRemote = async (workspacePath, collectionPath, remoteUrl) 
       throw new Error('Collection not found in workspace');
     }
 
-    await writeWorkspaceFileAtomic(workspacePath, generateYamlContent(config));
+    await writeWorkspaceFileAtomic(workspacePath, generateYamlContent(config), options);
     await addCollectionToWorkspaceGitignore(workspacePath, collectionPath);
     return config;
   });
 };
 
-const clearCollectionGitRemote = async (workspacePath, collectionPath) => {
+const clearCollectionGitRemote = async (workspacePath, collectionPath, options = {}) => {
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
     const target = path.normalize(collectionPath);
     let matched = false;
 
@@ -485,15 +734,15 @@ const clearCollectionGitRemote = async (workspacePath, collectionPath) => {
       throw new Error('Collection not found in workspace');
     }
 
-    await writeWorkspaceFileAtomic(workspacePath, generateYamlContent(config));
+    await writeWorkspaceFileAtomic(workspacePath, generateYamlContent(config), options);
     await removeCollectionFromWorkspaceGitignore(workspacePath, collectionPath);
     return config;
   });
 };
 
-const removeCollectionFromWorkspace = async (workspacePath, collectionPath) => {
+const removeCollectionFromWorkspace = async (workspacePath, collectionPath, options = {}) => {
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
 
     let removedCollection = null;
 
@@ -517,7 +766,7 @@ const removeCollectionFromWorkspace = async (workspacePath, collectionPath) => {
     });
 
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
 
     return {
       removedCollection,
@@ -532,13 +781,13 @@ const removeCollectionFromWorkspace = async (workspacePath, collectionPath) => {
  * @param {string} workspacePath - Absolute path to the workspace directory
  * @param {string[]} collectionPaths - Absolute collection pathnames in the desired order
  */
-const reorderWorkspaceCollections = async (workspacePath, collectionPaths) => {
+const reorderWorkspaceCollections = async (workspacePath, collectionPaths, options = {}) => {
   if (!Array.isArray(collectionPaths)) {
     throw new Error('collectionPaths must be an array');
   }
 
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
     const existing = config.collections || [];
 
     const inNewOrder = [];
@@ -559,7 +808,7 @@ const reorderWorkspaceCollections = async (workspacePath, collectionPaths) => {
     config.collections = [...inNewOrder, ...notInList];
 
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
   });
 };
 
@@ -594,21 +843,21 @@ const resolveAndFilterWorkspaceCollections = (workspacePath, rawCollections) => 
     .filter(Boolean);
 };
 
-const getWorkspaceCollections = (workspacePath) => {
-  const config = readWorkspaceConfig(workspacePath);
+const getWorkspaceCollections = (workspacePath, options = {}) => {
+  const config = readWorkspaceConfig(workspacePath, options);
   return resolveAndFilterWorkspaceCollections(workspacePath, config.collections);
 };
 
-const getUnopenableWorkspaceCollections = (workspacePath) => {
-  const config = readWorkspaceConfig(workspacePath);
+const getUnopenableWorkspaceCollections = (workspacePath, options = {}) => {
+  const config = readWorkspaceConfig(workspacePath, options);
 
   return resolveWorkspaceCollectionPaths(workspacePath, config.collections)
     .filter((collection) => !collection.remote && !isValidCollectionDirectory(collection.path))
     .map((collection) => ({ name: collection.name, path: collection.path }));
 };
 
-const getWorkspaceApiSpecs = (workspacePath) => {
-  const config = readWorkspaceConfig(workspacePath);
+const getWorkspaceApiSpecs = (workspacePath, options = {}) => {
+  const config = readWorkspaceConfig(workspacePath, options);
   const specs = config.specs || [];
 
   return specs.map((spec) => {
@@ -623,13 +872,13 @@ const getWorkspaceApiSpecs = (workspacePath) => {
   });
 };
 
-const addApiSpecToWorkspace = async (workspacePath, apiSpec) => {
+const addApiSpecToWorkspace = async (workspacePath, apiSpec, options = {}) => {
   if (!isValidSpecEntry(apiSpec)) {
     throw new Error('Invalid API spec: name and path are required');
   }
 
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
 
     if (!config.specs) {
       config.specs = [];
@@ -651,14 +900,14 @@ const addApiSpecToWorkspace = async (workspacePath, apiSpec) => {
     }
 
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
     return config.specs;
   });
 };
 
-const removeApiSpecFromWorkspace = async (workspacePath, apiSpecPath) => {
+const removeApiSpecFromWorkspace = async (workspacePath, apiSpecPath, options = {}) => {
   return withLock(getWorkspaceLockKey(workspacePath), async () => {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readWorkspaceConfig(workspacePath, options);
 
     if (!config.specs) {
       return { removedApiSpec: null, updatedConfig: config };
@@ -683,7 +932,7 @@ const removeApiSpecFromWorkspace = async (workspacePath, apiSpecPath) => {
     });
 
     const yamlContent = generateYamlContent(config);
-    await writeWorkspaceFileAtomic(workspacePath, yamlContent);
+    await writeWorkspaceFileAtomic(workspacePath, yamlContent, options);
 
     return {
       removedApiSpec,
@@ -709,7 +958,9 @@ module.exports = {
   createWorkspaceConfig,
   normalizeWorkspaceConfig,
   readWorkspaceConfig,
+  readWorkspaceConfigSnapshot,
   writeWorkspaceConfig,
+  withWorkspaceConfigTransaction,
   validateWorkspaceConfig,
   updateWorkspaceName,
   updateWorkspaceDocs,
@@ -725,6 +976,7 @@ module.exports = {
   addApiSpecToWorkspace,
   removeApiSpecFromWorkspace,
   generateYamlContent,
+  getWorkspaceConfigRevision,
   getWorkspaceUid,
   writeWorkspaceFileAtomic,
   isValidCollectionEntry,

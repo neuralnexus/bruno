@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   IconCheck,
@@ -15,7 +15,12 @@ import ExpandableEndpointRow from '../EndpointChangeSection/ExpandableEndpointRo
 import ConfirmSyncModal from '../ConfirmSyncModal';
 import SpecDiffModal from '../SpecDiffModal';
 import Help from 'components/Help';
-import { setReviewDecision, setReviewDecisions } from 'providers/ReduxStore/slices/openapi-sync';
+import {
+  selectOpenAPISyncScopeKey,
+  setReviewDecision,
+  setReviewDecisions
+} from 'providers/ReduxStore/slices/openapi-sync';
+import useScopeGeneration from '../hooks/useScopeGeneration/index';
 
 /**
  * Categorize remoteDrift endpoints using three-way merge.
@@ -87,19 +92,48 @@ const SyncReviewPage = ({
   onApplySync
 }) => {
   const dispatch = useDispatch();
-  const tabUiState = useSelector((state) => state.openapiSync?.tabUiState?.[collectionUid] || {});
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collectionUid));
+  const { captureScopeGeneration, isScopeGenerationCurrent } = useScopeGeneration(scopeKey);
+  const tabUiState = useSelector((state) => state.openapiSync?.tabUiState?.[scopeKey] || {});
   const [preserveValues, setPreserveValues] = useState(true);
-  const [showConfirmation, setShowConfirmation] = useState(false);
-  const [showSpecDiffModal, setShowSpecDiffModal] = useState(false);
-  const [isOpeningSpecDiff, setIsOpeningSpecDiff] = useState(false);
+  const [confirmationGeneration, setConfirmationGeneration] = useState(null);
+  const [specDiffModalGeneration, setSpecDiffModalGeneration] = useState(null);
+  const [openingSpecDiffGeneration, setOpeningSpecDiffGeneration] = useState(null);
+  const specDiffOperationRef = useRef(0);
+  const specDiffTimeoutRef = useRef(null);
+  const showConfirmation = isScopeGenerationCurrent(confirmationGeneration);
+  const showSpecDiffModal = isScopeGenerationCurrent(specDiffModalGeneration);
+  const isOpeningSpecDiff = isScopeGenerationCurrent(openingSpecDiffGeneration);
+
+  useLayoutEffect(() => {
+    specDiffOperationRef.current += 1;
+    if (specDiffTimeoutRef.current !== null) clearTimeout(specDiffTimeoutRef.current);
+    specDiffTimeoutRef.current = null;
+    setConfirmationGeneration(null);
+    setSpecDiffModalGeneration(null);
+    setOpeningSpecDiffGeneration(null);
+    setPreserveValues(true);
+
+    return () => {
+      specDiffOperationRef.current += 1;
+      if (specDiffTimeoutRef.current !== null) clearTimeout(specDiffTimeoutRef.current);
+      specDiffTimeoutRef.current = null;
+    };
+  }, [scopeKey]);
 
   // setTimeout lets the button's spinner paint before the modal mounts —
   // without it, React batches both state updates and the spinner never shows.
   const handleOpenSpecDiff = () => {
-    setIsOpeningSpecDiff(true);
-    setTimeout(() => {
-      setShowSpecDiffModal(true);
-      setIsOpeningSpecDiff(false);
+    const scopeGeneration = captureScopeGeneration();
+    if (scopeGeneration === null) return;
+    const operationGeneration = ++specDiffOperationRef.current;
+    setOpeningSpecDiffGeneration(scopeGeneration);
+    specDiffTimeoutRef.current = setTimeout(() => {
+      if (operationGeneration !== specDiffOperationRef.current
+        || !isScopeGenerationCurrent(scopeGeneration)) return;
+      specDiffTimeoutRef.current = null;
+      setSpecDiffModalGeneration(scopeGeneration);
+      setOpeningSpecDiffGeneration(null);
     }, 0);
   };
 
@@ -138,12 +172,12 @@ const SyncReviewPage = ({
   useEffect(() => {
     const hasNewDefaults = Object.keys(decisions).some((id) => !(id in savedDecisions));
     if (hasNewDefaults) {
-      dispatch(setReviewDecisions({ collectionUid, decisions }));
+      dispatch(setReviewDecisions({ scopeKey, decisions }));
     }
-  }, [decisions, savedDecisions, collectionUid, dispatch]);
+  }, [decisions, savedDecisions, scopeKey, dispatch]);
 
   const handleDecisionChange = (endpointId, decision) => {
-    dispatch(setReviewDecision({ collectionUid, endpointId, decision }));
+    dispatch(setReviewDecision({ scopeKey, endpointId, decision }));
   };
 
   // Bulk actions — all spec-driven sections
@@ -154,7 +188,7 @@ const SyncReviewPage = ({
   const setBulkDecision = (decision) => {
     const newDecisions = {};
     decidableEndpoints.forEach((ep) => { newDecisions[ep.id] = decision; });
-    dispatch(setReviewDecisions({ collectionUid, decisions: newDecisions }));
+    dispatch(setReviewDecisions({ scopeKey, decisions: newDecisions }));
   };
 
   const allAccepted = decidableEndpoints.length > 0
@@ -188,8 +222,9 @@ const SyncReviewPage = ({
     return groups;
   }, [specAddedEndpoints, specUpdatedEndpoints, specRemovedEndpoints, decisions]);
 
-  const handleConfirmApply = () => {
-    setShowConfirmation(false);
+  const handleConfirmApply = (requiredGeneration) => {
+    if (!isScopeGenerationCurrent(requiredGeneration)) return;
+    setConfirmationGeneration(null);
 
     // Filter based on decisions
     const filteredAddedEndpoints = specAddedEndpoints.filter(
@@ -425,7 +460,12 @@ const SyncReviewPage = ({
           </div>
           <div className="bar-actions">
             <Button
-              onClick={totalChanges === 0 ? handleConfirmApply : () => setShowConfirmation(true)}
+              onClick={totalChanges === 0
+                ? () => handleConfirmApply(captureScopeGeneration())
+                : () => {
+                    const generation = captureScopeGeneration();
+                    if (generation !== null) setConfirmationGeneration(generation);
+                  }}
               disabled={unresolvedConflicts > 0 || isSyncing}
               loading={isSyncing}
             >
@@ -439,8 +479,12 @@ const SyncReviewPage = ({
       {showConfirmation && (
         <ConfirmSyncModal
           groups={confirmGroups}
-          onCancel={() => setShowConfirmation(false)}
-          onSync={handleConfirmApply}
+          onCancel={() => {
+            if (isScopeGenerationCurrent(confirmationGeneration)) {
+              setConfirmationGeneration(null);
+            }
+          }}
+          onSync={() => handleConfirmApply(confirmationGeneration)}
           isSyncing={isSyncing}
         />
       )}
@@ -448,7 +492,11 @@ const SyncReviewPage = ({
       {showSpecDiffModal && (
         <SpecDiffModal
           specDrift={specDrift}
-          onClose={() => setShowSpecDiffModal(false)}
+          onClose={() => {
+            if (isScopeGenerationCurrent(specDiffModalGeneration)) {
+              setSpecDiffModalGeneration(null);
+            }
+          }}
         />
       )}
     </div>

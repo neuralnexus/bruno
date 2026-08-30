@@ -29,7 +29,7 @@ const parseSpecContent = (content) => {
   }
 };
 
-const readWorkspaceSpec = (workspacePath, specPath) => {
+const readWorkspaceSpec = (workspacePath, specPath, workspaceConfigCoordinator = null) => {
   if (!specPath) {
     throw new Error('API spec path is required.');
   }
@@ -37,7 +37,10 @@ const readWorkspaceSpec = (workspacePath, specPath) => {
   validateWorkspacePath(workspacePath);
 
   const resolvedPath = path.resolve(specPath);
-  const isRegisteredSpec = getWorkspaceApiSpecs(workspacePath)
+  const workspaceSpecs = workspaceConfigCoordinator
+    ? workspaceConfigCoordinator.getWorkspaceApiSpecs(workspacePath)
+    : getWorkspaceApiSpecs(workspacePath);
+  const isRegisteredSpec = workspaceSpecs
     .some((spec) => spec.path && path.resolve(spec.path) === resolvedPath);
 
   if (!isRegisteredSpec) {
@@ -51,7 +54,7 @@ const readWorkspaceSpec = (workspacePath, specPath) => {
   return parseSpecContent(fs.readFileSync(resolvedPath, 'utf8'));
 };
 
-const registerMockServerIpc = (mainWindow) => {
+const registerMockServerIpc = (mainWindow, workspaceConfigCoordinator = null) => {
   mockServer.setMainWindow(mainWindow);
 
   ipcMain.handle('renderer:mock-server-suggest-port', async (_event, payload = {}) => {
@@ -301,7 +304,11 @@ const registerMockServerIpc = (mainWindow) => {
         ...location
       } = payload;
 
-      const spec = readWorkspaceSpec(workspacePath || location.workspacePath, specPath);
+      const spec = readWorkspaceSpec(
+        workspacePath || location.workspacePath,
+        specPath,
+        workspaceConfigCoordinator
+      );
       const generatedResponses = buildMockResponsesFromSpec(spec, { generateFromSchema: Boolean(generateFromSchema) });
 
       if (!persist) {

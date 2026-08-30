@@ -1,6 +1,10 @@
 import { findItemInCollection, findItemInCollectionByPathname } from 'utils/collections';
 import path, { normalizePath } from 'utils/common/path';
 import { uuid } from 'utils/common';
+import {
+  cancelTabHydration,
+  startTabHydration
+} from 'providers/ReduxStore/slices/tabs/hydration';
 
 const normalizeTabType = (type) => {
   if (type === 'mock-server-dashboard' || type === 'mocker') {
@@ -776,9 +780,20 @@ export const hydrateCollectionTabs = async (
   restoreTabs,
   snapshotLookups = null,
   workspacePathname = null,
-  strictWorkspaceScope = false
+  strictWorkspaceScope = false,
+  isCurrent = () => true
 ) => {
   const { ipcRenderer } = window;
+  if (!isCurrent()) return;
+
+  const startHydrationAction = startTabHydration({ collectionUid: collection.uid });
+  const hydrationToken = startHydrationAction.payload.token;
+  dispatch(startHydrationAction);
+
+  const cancelHydration = () => dispatch(cancelTabHydration({
+    collectionUid: collection.uid,
+    token: hydrationToken
+  }));
 
   const tabsSnapshot = sanitizeSnapshotTabs(
     getTabsSnapshotFromLookups(
@@ -798,6 +813,11 @@ export const hydrateCollectionTabs = async (
     || isCollectionSharedAcrossWorkspaces(snapshotLookups, collection.pathname)
   );
 
+  if (!isCurrent()) {
+    cancelHydration();
+    return;
+  }
+
   if (
     tabsSnapshot
     && Array.isArray(tabsSnapshot.tabs)
@@ -806,24 +826,51 @@ export const hydrateCollectionTabs = async (
     dispatch(restoreTabs({
       collection,
       tabs: tabsSnapshot.tabs,
-      activeTab: tabsSnapshot.activeTab
+      activeTab: tabsSnapshot.activeTab,
+      hydrationToken
     }));
+  } else {
+    cancelHydration();
   }
 };
 
-export const hydrateTabs = async (collections, dispatch, restoreTabs, snapshotLookups = null, workspacePathname = null) => {
+export const hydrateTabs = async (
+  collections,
+  dispatch,
+  restoreTabs,
+  snapshotLookups = null,
+  workspacePathname = null,
+  isCurrent = () => true
+) => {
   await Promise.all(
-    collections.map((collection) => hydrateCollectionTabs(collection, dispatch, restoreTabs, snapshotLookups, workspacePathname))
+    collections.map((collection) => hydrateCollectionTabs(
+      collection,
+      dispatch,
+      restoreTabs,
+      snapshotLookups,
+      workspacePathname,
+      false,
+      isCurrent
+    ))
   );
 };
 
-export const getActiveTabFromSnapshot = async (collectionPathname, collection, snapshotLookups = null, workspacePathname = null) => {
+export const getActiveTabFromSnapshot = async (
+  collectionPathname,
+  collection,
+  snapshotLookups = null,
+  workspacePathname = null,
+  isCurrent = () => true
+) => {
   const { ipcRenderer } = window;
+  if (!isCurrent()) return null;
 
   const tabsSnapshot = sanitizeSnapshotTabs(
     getTabsSnapshotFromLookups(collectionPathname, snapshotLookups, workspacePathname)
     || await ipcRenderer.invoke('renderer:snapshot:get-tabs', collectionPathname, workspacePathname).catch(() => null)
   );
+
+  if (!isCurrent()) return null;
 
   if (!tabsSnapshot?.activeTab || !tabsSnapshot?.tabs?.length) return null;
 

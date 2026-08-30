@@ -29,7 +29,7 @@ import {
   getDocKey,
   readPersistedEditorState,
   writePersistedEditorState
-} from './state-persistence';
+} from 'providers/App/CodeEditorPersistence';
 import { usePersistenceScope } from 'hooks/usePersistedState/PersistedScopeProvider';
 
 const CodeMirror = require('codemirror');
@@ -62,7 +62,7 @@ class CodeEditor extends React.Component {
     };
   }
 
-  // Thin wrapper around the pure getDocKey helper from state-persistence.js.
+  // Thin wrapper around the app-owned persistence helper.
   // Kept on the class so the rest of the lifecycle code reads naturally.
   _getDocKey() {
     return getDocKey(this.props);

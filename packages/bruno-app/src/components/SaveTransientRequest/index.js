@@ -1,5 +1,5 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import { useSelector, useDispatch } from 'react-redux';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { useSelector, useDispatch, useStore } from 'react-redux';
 import Modal from 'components/Modal';
 import SearchInput from 'components/SearchInput';
 import Button from 'ui/Button';
@@ -14,7 +14,17 @@ import FolderBreadcrumbs from './FolderBreadcrumbs';
 import useCollectionFolderTree from 'hooks/useCollectionFolderTree';
 import { removeSaveTransientRequestModal } from 'providers/ReduxStore/slices/collections';
 import { insertTaskIntoQueue } from 'providers/ReduxStore/slices/app';
-import { newFolder, closeTabs, mountCollection, createCollection, browseDirectory } from 'providers/ReduxStore/slices/collections/actions';
+import { OPEN_REQUEST_TASK_ACK_TIMEOUT } from 'providers/ReduxStore/middlewares/tasks/middleware';
+import {
+  areFileSystemPathsEqual,
+  areOptionalFileSystemPathsEqual,
+  armOpenRequestTaskTimeout,
+  cancelTask,
+  createTaskLifecycle,
+  getCollectionTaskScope,
+  isTaskLifecyclePending
+} from 'providers/ReduxStore/middlewares/tasks/utils';
+import { newFolder, closeTabs, mountCollection, openMultipleCollections, createCollection, browseDirectory, isFileModePreparationPending } from 'providers/ReduxStore/slices/collections/actions';
 import { sanitizeName, validateName, validateNameError } from 'utils/common/regex';
 import { resolveRequestFilename } from 'utils/common/platform';
 import path, { normalizePath } from 'utils/common/path';
@@ -22,18 +32,66 @@ import {
   transformRequestToSaveToFilesystem,
   findCollectionByUid,
   findItemInCollection,
+  findItemInCollectionByPathname,
   areItemsLoading,
   isItemAFolder,
   isItemARequest,
-  hasStructuredRequestChanges
+  hasRequestFileModeRawProvenance,
+  needsRequestFileModeMaterialization
 } from 'utils/collections';
 import { DEFAULT_COLLECTION_FORMAT } from 'utils/common/constants';
 import { itemSchema } from '@usebruno/schema';
 import { uuid } from 'utils/common';
 import get from 'lodash/get';
 
+const pendingTransientSaves = new Set();
+const COLLECTION_OPEN_TIMEOUT = 10000;
+const RAW_FIDELITY_ERROR = 'File Mode content cannot be saved because structured changes would be lost. Reopen File Mode and try again.';
+
+const findCollectionByPath = (collections, pathname) => collections.find(
+  (candidate) => normalizePath(candidate.pathname) === normalizePath(pathname)
+);
+
+const getActiveWorkspace = (state) => state.workspaces.workspaces.find(
+  (workspace) => workspace.uid === state.workspaces.activeWorkspaceUid
+);
+
+const waitForCollectionInStore = (store, collectionPathname, workspaceUid) => new Promise((resolve, reject) => {
+  let settled = false;
+  const cleanup = { timeout: null, unsubscribe: () => {} };
+
+  const finish = (callback, value) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(cleanup.timeout);
+    cleanup.unsubscribe();
+    callback(value);
+  };
+
+  const check = () => {
+    const state = store.getState();
+    if (state.workspaces.activeWorkspaceUid !== workspaceUid) {
+      finish(reject, new Error('The active workspace changed while opening the collection'));
+      return;
+    }
+
+    const reduxCollection = findCollectionByPath(state.collections.collections, collectionPathname);
+    if (reduxCollection) {
+      finish(resolve, reduxCollection);
+    }
+  };
+
+  cleanup.unsubscribe = store.subscribe(check);
+  cleanup.timeout = setTimeout(
+    () => finish(reject, new Error('The collection did not open in time')),
+    COLLECTION_OPEN_TIMEOUT
+  );
+  check();
+});
+
 const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOpen = false, onClose, closeAfterSave = false }) => {
   const dispatch = useDispatch();
+  const store = useStore();
 
   const latestCollection = useSelector((state) =>
     collectionProp ? findCollectionByUid(state.collections.collections, collectionProp.uid) : null
@@ -79,18 +137,22 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
   const [showFilesystemName, setShowFilesystemName] = useState(false);
   const [isEditingFolderFilename, setIsEditingFolderFilename] = useState(false);
   const [pendingFolderNavigation, setPendingFolderNavigation] = useState(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
+  const collectionSelectionRef = useRef(0);
 
   // State for new collection creation
   const [newCollection, setNewCollection] = useState({ show: false, name: '', location: '', format: DEFAULT_COLLECTION_FORMAT });
 
   const [selectedTargetCollectionPath, setSelectedTargetCollectionPath] = useState(null);
+  const [pendingTargetCollectionPath, setPendingTargetCollectionPath] = useState(null);
   const [isSelectingCollection, setIsSelectingCollection] = useState(isScratchCollection);
   const folderTreeCollectionUid = selectedTargetCollectionPath
-    ? availableCollections.find((c) => (c.path || c.pathname) === selectedTargetCollectionPath)?.uid
+    ? availableCollections.find((c) => normalizePath(c.path || c.pathname) === normalizePath(selectedTargetCollectionPath))?.uid
     : collection?.uid;
 
   const selectedTargetCollection = selectedTargetCollectionPath
-    ? availableCollections.find((c) => (c.path || c.pathname) === selectedTargetCollectionPath)
+    ? availableCollections.find((c) => normalizePath(c.path || c.pathname) === normalizePath(selectedTargetCollectionPath))
     : null;
 
   useEffect(() => {
@@ -124,7 +186,9 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
     setShowFilesystemName(false);
     setIsEditingFolderFilename(false);
     setPendingFolderNavigation(null);
+    collectionSelectionRef.current += 1;
     setSelectedTargetCollectionPath(null);
+    setPendingTargetCollectionPath(null);
     setIsSelectingCollection(isScratchCollection);
     // Reset new collection state
     setNewCollection({ show: false, name: '', location: '', format: DEFAULT_COLLECTION_FORMAT });
@@ -155,41 +219,107 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
   }, [currentFolders, searchText]);
 
   const handleCancel = () => {
+    if (isSavingRef.current) return false;
     resetForm();
     handleClose();
+    return true;
   };
 
-  const handleSelectCollection = useCallback((selectedCollection) => {
+  const handleSelectCollection = useCallback(async (selectedCollection) => {
     const collectionPath = selectedCollection.path || selectedCollection.pathname;
-    const isMounted = selectedCollection.mountStatus === 'mounted';
-    const isFullyLoaded = isMounted && !areItemsLoading(selectedCollection);
+    const selectionWorkspace = getActiveWorkspace(store.getState());
+    if (!collectionPath || !selectionWorkspace) return;
 
-    setSelectedTargetCollectionPath(collectionPath);
-
-    if (isFullyLoaded) {
-      setIsSelectingCollection(false);
-      return;
-    }
-
-    if (!isMounted && selectedCollection.mountStatus !== 'mounting') {
-      dispatch(
-        mountCollection({
-          collectionUid: selectedCollection.uid || uuid(),
-          collectionPathname: collectionPath,
-          brunoConfig: selectedCollection.brunoConfig
-        })
-      );
-    }
-  }, [dispatch]);
-
-  const handleConfirm = async () => {
-    if (!item || !collection || !latestItem) {
-      return;
-    }
-
-    const targetCollection = selectedTargetCollection || latestCollection || collection;
+    const selectionId = collectionSelectionRef.current + 1;
+    collectionSelectionRef.current = selectionId;
+    setPendingTargetCollectionPath(collectionPath);
+    setSelectedTargetCollectionPath(null);
+    reset();
 
     try {
+      let reduxCollection = findCollectionByPath(store.getState().collections.collections, collectionPath);
+      if (!reduxCollection) {
+        const openResult = await dispatch(openMultipleCollections([collectionPath], {
+          workspacePath: selectionWorkspace.pathname,
+          silent: true
+        }));
+        const wasOpened = openResult?.opened?.some(
+          (openedPathname) => normalizePath(openedPathname) === normalizePath(collectionPath)
+        );
+        if (!wasOpened) {
+          throw new Error('The collection could not be opened');
+        }
+        reduxCollection = await waitForCollectionInStore(store, collectionPath, selectionWorkspace.uid);
+      }
+
+      if (collectionSelectionRef.current !== selectionId) return;
+      if (store.getState().workspaces.activeWorkspaceUid !== selectionWorkspace.uid) {
+        throw new Error('The active workspace changed while opening the collection');
+      }
+
+      await dispatch(mountCollection({
+        collectionUid: reduxCollection.uid,
+        collectionPathname: reduxCollection.pathname,
+        brunoConfig: reduxCollection.brunoConfig,
+        workspacePathname: selectionWorkspace.pathname || null
+      }));
+
+      if (collectionSelectionRef.current !== selectionId) return;
+      const state = store.getState();
+      const mountedCollection = findCollectionByPath(state.collections.collections, collectionPath);
+      if (state.workspaces.activeWorkspaceUid !== selectionWorkspace.uid
+        || !mountedCollection
+        || mountedCollection.mountStatus !== 'mounted') {
+        throw new Error('The collection was not mounted in the active workspace');
+      }
+
+      setSelectedTargetCollectionPath(mountedCollection.pathname);
+      if (!areItemsLoading(mountedCollection)) {
+        setIsSelectingCollection(false);
+      }
+    } catch (error) {
+      if (collectionSelectionRef.current === selectionId) {
+        setSelectedTargetCollectionPath(null);
+        toast.error(error?.message || 'Failed to open collection');
+      }
+    } finally {
+      if (collectionSelectionRef.current === selectionId) {
+        setPendingTargetCollectionPath(null);
+      }
+    }
+  }, [dispatch, reset, store]);
+
+  const handleConfirm = async () => {
+    const saveKey = item && collection ? `${collection.uid}:${item.uid}` : null;
+    if (isSavingRef.current || !saveKey || pendingTransientSaves.has(saveKey) || !latestItem) {
+      return;
+    }
+
+    let targetCollection;
+    let saveWorkspace;
+    let openTaskUid;
+    let openTaskLifecycle;
+    let saveCompleted = false;
+    isSavingRef.current = true;
+    pendingTransientSaves.add(saveKey);
+    setIsSaving(true);
+
+    try {
+      const initialState = store.getState();
+      saveWorkspace = getActiveWorkspace(initialState);
+      const targetReference = selectedTargetCollection || latestCollection || collection;
+      targetCollection = findCollectionByUid(initialState.collections.collections, targetReference?.uid)
+        || findCollectionByPath(initialState.collections.collections, targetReference?.pathname);
+      if (!saveWorkspace || !targetCollection || targetCollection.mountStatus !== 'mounted') {
+        throw new Error('The target collection is not mounted in the active workspace');
+      }
+
+      if (isFileModePreparationPending(collection.uid)
+        || (latestCollection?.fileMode && needsRequestFileModeMaterialization(latestItem))) {
+        toast.error('Wait for File Mode to finish preparing before saving');
+        return;
+      }
+
       const { ipcRenderer } = window;
 
       const selectedFolder = getCurrentSelectedFolder();
@@ -207,82 +337,131 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
       }
 
       const sanitizedFilename = sanitizeName(trimmedName);
-
-      const rawContent = latestItem.draft?.raw ?? latestItem.raw;
-      const hasAuthoritativeRaw = Boolean(
-        latestItem.hasFileModeDraft
-        || (typeof latestItem.draft?.raw === 'string' && latestItem.draft.raw !== latestItem.raw)
-      );
-      const shouldUseRawContent = hasAuthoritativeRaw
-        && (!hasStructuredRequestChanges(latestItem) || latestCollection?.fileMode);
-      let baseItem;
-      if (shouldUseRawContent) {
-        const rawSourceFormat = collection.format || DEFAULT_COLLECTION_FORMAT;
-        try {
-          const parsed = await ipcRenderer.invoke(
-            'renderer:convert-to-json',
-            latestItem,
-            rawContent,
-            rawSourceFormat
-          );
-          baseItem = { ...latestItem, ...parsed, uid: latestItem.uid, pathname: latestItem.pathname };
-        } catch {
-          toast.error('Invalid request content - fix it in file mode before saving');
-          return;
-        }
-      } else {
-        baseItem = latestItem.draft ? { ...latestItem, ...latestItem.draft } : { ...latestItem };
-      }
-
-      const itemToSave = { ...baseItem };
-      itemToSave.name = sanitizedFilename;
+      const hasRawProvenance = hasRequestFileModeRawProvenance(latestItem);
+      const rawContent = (latestItem.draft || latestItem).raw;
       const targetItems = selectedFolder?.items || targetCollection.items || [];
       const persistedSequences = filter(
         targetItems,
         (targetItem) => !targetItem.isTransient
           && (isItemAFolder(targetItem) || isItemARequest(targetItem) || targetItem.type === 'app')
       ).map((targetItem) => Number(targetItem.seq) || 0);
-      itemToSave.seq = Math.max(0, ...persistedSequences) + 1;
-      delete itemToSave.draft;
-      delete itemToSave.raw;
+      const targetSequence = Math.max(0, ...persistedSequences) + 1;
+      const itemToSave = latestItem.draft
+        ? {
+            ...latestItem,
+            draft: {
+              ...latestItem.draft,
+              name: sanitizedFilename,
+              seq: targetSequence
+            }
+          }
+        : { ...latestItem, name: sanitizedFilename, seq: targetSequence };
 
-      const transformedItem = transformRequestToSaveToFilesystem(itemToSave);
+      let transformedItem;
+      try {
+        // This also proves authored raw differs only in patchable name/sequence metadata.
+        transformedItem = transformRequestToSaveToFilesystem(itemToSave);
+      } catch (error) {
+        if (hasRawProvenance) {
+          toast.error(RAW_FIDELITY_ERROR);
+          return;
+        }
+        throw error;
+      }
       await itemSchema.validate(transformedItem);
 
       const targetFormat = targetCollection.format || DEFAULT_COLLECTION_FORMAT;
       const sourceFormat = collection.format || DEFAULT_COLLECTION_FORMAT;
+      if (hasRawProvenance && sourceFormat !== targetFormat) {
+        toast.error('File Mode content must be saved to a collection with the same format');
+        return;
+      }
       const targetFilename = resolveRequestFilename(sanitizedFilename, targetFormat);
       const targetPathname = path.join(targetDirname, targetFilename);
+      if (findItemInCollectionByPathname(targetCollection, targetPathname)) {
+        toast.error('A request with this filename already exists in the selected folder');
+        return;
+      }
+      const validatedTarget = await ipcRenderer.invoke('renderer:validate-transient-save-target', {
+        targetDirname,
+        targetFilename,
+        workspacePath: saveWorkspace.pathname || null,
+        workspaceUid: saveWorkspace.uid
+      });
+      if (typeof validatedTarget?.saveToken !== 'string'
+        || typeof validatedTarget?.targetPathname !== 'string'
+        || !areFileSystemPathsEqual(validatedTarget.targetPathname, targetPathname)) {
+        throw new Error('Save target changed during validation');
+      }
 
-      const saveResult = await ipcRenderer.invoke('renderer:save-transient-request', {
+      const preflightState = store.getState();
+      const preflightWorkspace = getActiveWorkspace(preflightState);
+      const authorizedTargetCollection = findCollectionByUid(preflightState.collections.collections, targetCollection.uid);
+      if (!preflightWorkspace
+        || preflightWorkspace.uid !== saveWorkspace.uid
+        || !areOptionalFileSystemPathsEqual(preflightWorkspace.pathname, saveWorkspace.pathname)
+        || !authorizedTargetCollection
+        || !areFileSystemPathsEqual(authorizedTargetCollection.pathname, targetCollection.pathname)
+        || authorizedTargetCollection.mountStatus !== 'mounted') {
+        throw new Error('The save target changed during validation');
+      }
+      targetCollection = authorizedTargetCollection;
+
+      if (!closeAfterSave) {
+        openTaskUid = uuid();
+        const taskScope = getCollectionTaskScope(preflightState, targetCollection);
+        openTaskLifecycle = createTaskLifecycle(openTaskUid);
+        dispatch(
+          insertTaskIntoQueue({
+            uid: openTaskUid,
+            taskLifecycleId: openTaskLifecycle.lifecycleId,
+            type: 'OPEN_REQUEST',
+            collectionUid: targetCollection.uid,
+            ...taskScope,
+            itemPathname: targetPathname,
+            preview: false
+          })
+        );
+      }
+
+      await ipcRenderer.invoke('renderer:save-transient-request', {
+        saveToken: validatedTarget.saveToken,
         sourcePathname: item.pathname,
         targetDirname,
         targetFilename,
         request: transformedItem,
         sourceFormat,
-        ...(shouldUseRawContent && sourceFormat === targetFormat ? { rawContent } : {})
+        workspacePath: saveWorkspace.pathname || null,
+        workspaceUid: saveWorkspace.uid,
+        ...(hasRawProvenance ? { rawContent } : {})
       });
-      const savedPathname = saveResult?.newPathname || targetPathname;
-
-      if (!closeAfterSave) {
-        dispatch(
-          insertTaskIntoQueue({
-            uid: uuid(),
-            type: 'OPEN_REQUEST',
-            collectionUid: targetCollection.uid,
-            itemPathname: savedPathname,
-            preview: false
-          })
-        );
+      saveCompleted = true;
+      if (openTaskLifecycle && isTaskLifecyclePending(openTaskLifecycle)) {
+        dispatch(armOpenRequestTaskTimeout({
+          taskUid: openTaskUid,
+          lifecycleId: openTaskLifecycle.lifecycleId,
+          acknowledgementTimeoutMs: OPEN_REQUEST_TASK_ACK_TIMEOUT
+        }));
       }
 
       await dispatch(closeTabs({ tabUids: [item.uid] }));
 
       toast.success('Request saved successfully');
       handleClose();
-    } catch {
+    } catch (error) {
+      if (openTaskLifecycle && !saveCompleted && isTaskLifecyclePending(openTaskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: openTaskUid,
+          lifecycleId: openTaskLifecycle.lifecycleId,
+          reason: 'transient save failed'
+        }));
+      }
       toast.error('Failed to save request');
-      console.error('Failed to save transient request');
+      console.error('Failed to save transient request', error);
+    } finally {
+      isSavingRef.current = false;
+      pendingTransientSaves.delete(saveKey);
+      setIsSaving(false);
     }
   };
 
@@ -402,10 +581,14 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
         size="sm"
         title={isSelectingCollection ? 'Select Collection' : 'Save Request'}
         handleCancel={handleCancel}
+        canClose={() => !isSavingRef.current}
         handleConfirm={handleConfirm}
         confirmText="Save"
         cancelText="Cancel"
         hideFooter={true}
+        hideClose={isSaving}
+        disableEscapeKey={isSaving}
+        disableCloseOnOutsideClick={isSaving}
         dataTestId="save-transient-request-modal"
       >
         <div className="save-request-form">
@@ -473,7 +656,7 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
                           collectionUid={coll.uid}
                           collectionPath={collPath}
                           collectionName={coll.name}
-                          isSelected={selectedTargetCollectionPath === collPath}
+                          isSelected={normalizePath(selectedTargetCollectionPath || pendingTargetCollectionPath || '') === normalizePath(collPath)}
                           onSelect={() => handleSelectCollection(coll)}
                         />
                       );
@@ -824,11 +1007,11 @@ const SaveTransientRequest = ({ item: itemProp, collection: collectionProp, isOp
             )}
           </div>
           <div className="footer-right">
-            <Button type="button" color="secondary" variant="ghost" onClick={handleCancel}>
+            <Button type="button" color="secondary" variant="ghost" onClick={handleCancel} disabled={isSaving}>
               Cancel
             </Button>
             {!isSelectingCollection && (
-              <Button type="button" color="primary" onClick={handleConfirm} data-testid="save-transient-request-submit">
+              <Button type="button" color="primary" onClick={handleConfirm} disabled={isSaving} data-testid="save-transient-request-submit">
                 Save
               </Button>
             )}

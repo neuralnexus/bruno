@@ -305,7 +305,7 @@ const getOAuth2TokenUsingAuthorizationCode = async ({ request, collectionUid, fo
 const getOAuth2AuthorizationCode = (request, codeChallenge, collectionUid) => {
   return new Promise(async (resolve, reject) => {
     const { oauth2 } = request;
-    const { callbackUrl, clientId, authorizationUrl, scope, state, pkce, accessTokenUrl, additionalParameters } = oauth2;
+    const { callbackUrl, clientId, authorizationUrl, scope, state, pkce, additionalParameters } = oauth2;
     const useSystemBrowser = preferencesUtil.shouldUseSystemBrowser();
     const effectiveCallbackUrl = callbackUrl && callbackUrl.length ? callbackUrl : BRUNO_OAUTH2_CALLBACK_URL;
     // Always append a cryptographically random nonce to the user-configured state
@@ -347,7 +347,7 @@ const getOAuth2AuthorizationCode = (request, codeChallenge, collectionUid) => {
       const { authorizationCode, debugInfo } = await authorizeFunction({
         authorizeUrl,
         callbackUrl: effectiveCallbackUrl,
-        session: oauth2Store.getSessionIdOfCollection({ collectionUid, url: accessTokenUrl }),
+        session: oauth2Store.getSessionIdOfCollection({ collectionUid }),
         expectedState: effectiveState,
         additionalHeaders: getAdditionalHeaders(additionalParameters?.authorization)
       });
@@ -883,7 +883,7 @@ const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid, forceF
     const result = await authorizeFunction({
       authorizeUrl,
       callbackUrl: effectiveCallbackUrl,
-      session: oauth2Store.getSessionIdOfCollection({ collectionUid, url: authorizationUrl }),
+      session: oauth2Store.getSessionIdOfCollection({ collectionUid }),
       grantType: 'implicit',
       expectedState: effectiveState,
       additionalHeaders: getAdditionalHeaders(additionalParameters?.authorization)

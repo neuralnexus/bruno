@@ -14,3 +14,4 @@ export * from './mock-server';
 export * from '../snapshot';
 export * from './request-settings';
 export * from './variables-tab';
+export * from './title-bar';

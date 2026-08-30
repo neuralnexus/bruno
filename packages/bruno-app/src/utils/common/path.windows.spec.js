@@ -5,7 +5,7 @@ jest.mock('platform', () => ({
   }
 }));
 
-import { getRelativePath, getBasename, getAbsoluteFilePath, getRelativePathWithinBasePath, isPathExternalToBasePath } from './path';
+import { getRelativePath, getBasename, getAbsoluteFilePath, getRelativePathWithinBasePath, isPathWithinBasePath, isPathExternalToBasePath } from './path';
 
 describe('Path Utilities - Windows Platform', () => {
   describe('getRelativePath', () => {
@@ -447,6 +447,23 @@ describe('Path Utilities - Windows Platform', () => {
     it('should return false when either input is missing', () => {
       expect(isPathExternalToBasePath('', 'C:\\Users\\John\\Workspace\\api')).toBe(false);
       expect(isPathExternalToBasePath('C:\\Users\\John\\Workspace', '')).toBe(false);
+    });
+  });
+
+  describe('isPathWithinBasePath', () => {
+    it('matches descendant paths case-insensitively on Windows', () => {
+      expect(isPathWithinBasePath(
+        'C:\\Temp\\Bruno-Transient',
+        'c:\\temp\\bruno-transient\\request.bru'
+      )).toBe(true);
+    });
+
+    it('rejects prefix siblings and paths on another drive', () => {
+      expect(isPathWithinBasePath(
+        'C:\\Temp\\Bruno-Transient',
+        'C:\\Temp\\Bruno-Transient-Copy\\request.bru'
+      )).toBe(false);
+      expect(isPathWithinBasePath('C:\\Temp\\Bruno-Transient', 'D:\\request.bru')).toBe(false);
     });
   });
 });

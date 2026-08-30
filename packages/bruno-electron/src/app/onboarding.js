@@ -2,19 +2,73 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { app, ipcMain } = require('electron');
 const { preferencesUtil, getPreferences, savePreferences } = require('../store/preferences');
-const { importCollection, findUniqueFolderName } = require('../utils/collection-import');
+const { importCollection, findUniqueFolderName } = require('./collection-import');
 const { resolveDefaultLocation } = require('../utils/default-location');
+const {
+  emitCollectionOpened,
+  pinCollectionRoot,
+  rollbackCollectionWorkspace
+} = require('./collections');
+const {
+  getCollectionSession,
+  unregisterCollectionSession
+} = require('../services/collection-session-registry');
 
 let pendingSampleCollection = null;
 
-// When workspaces are ready, send any pending collection-opened event
-// This ensures the sample collection appears in the sidebar after the workspace exists
-ipcMain.on('main:workspaces-ready', (mainWindow) => {
-  if (pendingSampleCollection) {
-    const { mainWindow: win, collectionPath, uid, brunoConfig } = pendingSampleCollection;
-    win.webContents.send('main:collection-opened', collectionPath, uid, brunoConfig);
-    ipcMain.emit('main:collection-opened', win, collectionPath, uid, brunoConfig);
-    pendingSampleCollection = null;
+// The import is already authorized. Retain and reassert that exact capability
+// when workspaces become ready instead of authorizing whatever occupies its path.
+ipcMain.on('main:workspaces-ready', async () => {
+  const pending = pendingSampleCollection;
+  pendingSampleCollection = null;
+  if (!pending) return;
+
+  const {
+    mainWindow: win,
+    collectionPath,
+    uid,
+    brunoConfig,
+    eventOptions,
+    workspaceRegistration
+  } = pending;
+  try {
+    const root = pending.root || await pinCollectionRoot(collectionPath);
+    await emitCollectionOpened(
+      win,
+      collectionPath,
+      uid,
+      brunoConfig,
+      eventOptions || {
+        silent: false,
+        workspacePathname: null,
+        workspaceUid: 'default',
+        switchGeneration: null
+      },
+      root,
+      workspaceRegistration
+    );
+  } catch (error) {
+    const cleanupErrors = [];
+    if (workspaceRegistration) {
+      try {
+        await rollbackCollectionWorkspace(uid, workspaceRegistration);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+    if (getCollectionSession(uid)) {
+      try {
+        unregisterCollectionSession(collectionPath, uid);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+    console.error(
+      'Failed to emit the onboarding sample collection:',
+      cleanupErrors.length
+        ? new AggregateError([error, ...cleanupErrors], 'Onboarding authorization rollback was incomplete')
+        : error
+    );
   }
 });
 
@@ -45,17 +99,25 @@ async function importSampleCollection(collectionLocation, mainWindow) {
     const {
       collectionPath: createdPath,
       uid,
-      brunoConfig
+      brunoConfig,
+      root,
+      eventOptions,
+      workspaceRegistration
     } = await importCollection(
       collectionToImport,
       collectionLocation,
       mainWindow,
       collectionName,
       undefined, // format - use default
-      { skipOpenEvent: true } // Don't send event yet - renderer isn't ready
+      {
+        skipOpenEvent: true,
+        // Onboarding always originates in the default workspace; it must not be
+        // inferred from whichever renderer workspace later happens to be active.
+        workspaceUid: 'default'
+      }
     );
 
-    return { collectionPath: createdPath, uid, brunoConfig };
+    return { collectionPath: createdPath, uid, brunoConfig, root, eventOptions, workspaceRegistration };
   } catch (error) {
     console.error('Failed to import sample collection:', error);
     throw error;
@@ -97,7 +159,7 @@ async function onboardUser(mainWindow, lastOpenedCollections) {
       const collectionInfo = await importSampleCollection(collectionLocation, mainWindow);
 
       // Store collection info to open after renderer is ready
-      // The main:collection-opened event is deferred until main:renderer-ready is emitted
+      // The main:collection-opened event is deferred until workspaces are ready.
       pendingSampleCollection = { mainWindow, ...collectionInfo };
     }
 

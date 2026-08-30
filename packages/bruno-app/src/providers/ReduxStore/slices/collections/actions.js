@@ -8,8 +8,18 @@ import find from 'lodash/find';
 import get from 'lodash/get';
 import set from 'lodash/set';
 import trim from 'lodash/trim';
-import path, { normalizePath, isPathExternalToBasePath } from 'utils/common/path';
-import { insertTaskIntoQueue, removeTaskFromQueue } from 'providers/ReduxStore/slices/app';
+import path, { areFileSystemPathsEqual, normalizePath, isPathExternalToBasePath } from 'utils/common/path';
+import { insertTaskIntoQueue } from 'providers/ReduxStore/slices/app';
+import {
+  armOpenRequestTaskTimeout,
+  cancelTask,
+  createTaskLifecycle,
+  getCollectionTaskScope,
+  isCollectionTaskScopeCurrent,
+  isTaskLifecyclePending,
+  requireTaskAcknowledgement,
+  waitForTaskCompletion
+} from 'providers/ReduxStore/middlewares/tasks/utils';
 import toast from 'react-hot-toast';
 import IpcErrorModal from 'components/Errors/IpcErrorModal/index';
 import SaveFileErrorModal from 'components/Errors/SaveFileErrorModal/index';
@@ -23,10 +33,17 @@ import {
   isItemARequest,
   getAllVariables,
   hasStructuredRequestChanges,
+  hasCurrentRequestFileModeRaw,
+  hasRequestFileModeRawProvenance,
+  getRequestFileModeContentFingerprint,
+  getRequestFileModeFingerprint,
+  needsRequestFileModeMaterialization,
+  replaceRequestFileModeStructuredFields,
   transformRequestToSaveToFilesystem,
   transformCollectionRootToSave,
   flattenItems,
-  isScratchCollection
+  isScratchCollection,
+  areRequestFileModeRoundTripItemsEquivalent
 } from 'utils/collections';
 import { uuid, waitForNextTick } from 'utils/common';
 import {
@@ -36,7 +53,9 @@ import {
   sendCollectionOauth2Request as _sendCollectionOauth2Request,
   sendGrpcRequest,
   sendNetworkRequest,
-  sendWsRequest
+  sendWsRequest,
+  getActiveWorkspaceContext,
+  getActiveWsConnectionContext
 } from 'utils/network/index';
 import { callIpc } from 'utils/common/ipc';
 import brunoClipboard from 'utils/bruno-clipboard';
@@ -82,13 +101,27 @@ import {
   removeTransientDirectory,
   addSaveTransientRequestModal,
   updatePathParam,
+  toggleCollectionFileMode as _toggleCollectionFileMode,
+  updateFileContent as _updateFileContent,
+  applyFileModeContent as _applyFileModeContent,
   toggleCollection,
   updateSettingsSelectedTab
 } from './index';
 
 import { each } from 'lodash';
-import { addTab, closeTabs as _closeTabs, focusTab, restoreTabs, reopenLastClosedTab } from 'providers/ReduxStore/slices/tabs';
-import { clearOpenApiSyncTabState } from 'providers/ReduxStore/slices/openapi-sync';
+import {
+  addTab,
+  cancelTabHydration,
+  closeTabs as _closeTabs,
+  focusTab,
+  reopenLastClosedTab,
+  restoreTabs,
+  startTabHydration
+} from 'providers/ReduxStore/slices/tabs';
+import {
+  clearOpenApiSyncTabState,
+  getOpenAPISyncScopeKey
+} from 'providers/ReduxStore/slices/openapi-sync';
 import { removeCollectionFromWorkspace } from 'providers/ReduxStore/slices/workspaces';
 import { resolveRequestFilename } from 'utils/common/platform';
 import { interpolateUrl, parsePathParams, splitOnFirst } from 'utils/url/index';
@@ -112,12 +145,15 @@ import { migrationStarted, migrationCancelRequested, migrationEnded } from 'prov
 import { flushSnapshotNow } from 'providers/ReduxStore/middlewares/snapshot/middleware';
 import { saveGlobalEnvironment, _clearScriptGlobalEnvBaseline } from 'providers/ReduxStore/slices/global-environments';
 import { getTabToFocusForCurrentWorkspace } from 'providers/ReduxStore/slices/workspaces/getTabToFocusForCurrentWorkspace';
+import { getWorkspaceSwitchGeneration } from 'providers/ReduxStore/workspace-switch-generation';
 import { clearPersistedScope } from 'hooks/usePersistedState/PersistedScopeProvider';
 import {
   getCollectionEnvironmentPath,
   findCollectionEnvironmentFromSnapshot,
   hydrateCollectionTabs,
-  hydrateSnapshotLookups
+  hydrateSnapshotLookups,
+  serializeActiveTab,
+  serializeTab
 } from 'utils/snapshot';
 
 // generate a unique names
@@ -237,24 +273,19 @@ const createDuplicateRequestBootstrap = ({ type, filename, seq }) => {
   return item;
 };
 
-const waitForTaskCompletion = (getState, taskUid, { intervalMs = 25 } = {}) => {
-  return new Promise((resolve) => {
-    const check = () => {
-      const pending = getState().app.taskQueue.some((task) => task.uid === taskUid);
-      if (!pending) return resolve();
-      setTimeout(check, intervalMs);
-    };
-    check();
-  });
-};
-
-const withTimeout = (promise, timeoutMs, message) => {
-  let timeout;
-  const timeoutPromise = new Promise((_resolve, reject) => {
-    timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
-  });
-
-  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeout));
+const deleteTransientRequestBootstrap = async (ipcRenderer, fullPathname, transientRoot) => {
+  const cleanupResult = await ipcRenderer.invoke(
+    'renderer:delete-transient-requests',
+    [fullPathname],
+    transientRoot
+  );
+  if (cleanupResult?.errors?.length) {
+    throw new Error(cleanupResult.errors.map((result) => result.error).join(', '));
+  }
+  const unsafeSkips = cleanupResult?.skipped?.filter((result) => result.reason !== 'File does not exist') || [];
+  if (unsafeSkips.length > 0) {
+    throw new Error(unsafeSkips.map((result) => result.reason).join(', '));
+  }
 };
 
 const createRequestFileAndQueueOpen = async ({
@@ -269,6 +300,8 @@ const createRequestFileAndQueueOpen = async ({
   const { ipcRenderer } = window;
   const taskUid = uuid();
   const state = getState();
+  const taskScope = getCollectionTaskScope(state, collection);
+  const taskLifecycle = createTaskLifecycle(taskUid);
   const transientRoot = isScratchCollection(collection, state.workspaces?.workspaces || [])
     ? collection.pathname
     : item.isTransient
@@ -277,8 +310,10 @@ const createRequestFileAndQueueOpen = async ({
 
   dispatch(insertTaskIntoQueue({
     uid: taskUid,
+    taskLifecycleId: taskLifecycle.lifecycleId,
     type: 'OPEN_REQUEST',
     collectionUid: collection.uid,
+    ...taskScope,
     itemPathname: fullPathname,
     preview,
     replacePreview,
@@ -288,34 +323,139 @@ const createRequestFileAndQueueOpen = async ({
   let result;
   try {
     result = await ipcRenderer.invoke('renderer:new-request', fullPathname, item);
+    if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(armOpenRequestTaskTimeout({ taskUid, lifecycleId: taskLifecycle.lifecycleId }));
+    }
     if (transientRoot) {
-      await withTimeout(
-        waitForTaskCompletion(getState, taskUid),
-        10000,
+      requireTaskAcknowledgement(
+        await waitForTaskCompletion(taskLifecycle),
         'The transient request could not be opened'
       );
     }
     return result;
   } catch (error) {
-    const latestState = getState();
-    const latestCollection = findCollectionByUid(latestState.collections.collections, collection.uid);
-    const openedItem = latestCollection
-      ? flattenItems(latestCollection.items).find((candidate) => candidate.pathname === fullPathname)
-      : null;
-    const openedTab = latestState.tabs.tabs.find((tab) => tab.pathname === fullPathname);
-    const taskIsPending = latestState.app.taskQueue.some((task) => task.uid === taskUid);
-    if (transientRoot && !taskIsPending && openedItem?.isTransient && openedTab) {
-      return result;
+    if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(cancelTask({
+        taskUid,
+        lifecycleId: taskLifecycle.lifecycleId,
+        reason: 'request write failed'
+      }));
     }
-    dispatch(removeTaskFromQueue({ taskUid }));
     if (transientRoot) {
-      await ipcRenderer.invoke('renderer:delete-transient-requests', [fullPathname], transientRoot).catch(() => {});
+      const latestState = getState();
+      const latestCollection = findCollectionByUid(latestState.collections.collections, collection.uid);
+      const openedItem = latestCollection
+        ? flattenItems(latestCollection.items).find((candidate) => candidate.pathname === fullPathname)
+        : null;
+      const openedTab = latestState.tabs?.tabs?.find((tab) => tab.pathname === fullPathname);
+      let bootstrapDeleted = false;
+      try {
+        await deleteTransientRequestBootstrap(ipcRenderer, fullPathname, transientRoot);
+        bootstrapDeleted = true;
+      } catch (cleanupError) {
+        console.error('Failed to clean up transient request:', cleanupError);
+      }
+      if (bootstrapDeleted && openedItem) {
+        dispatch(_deleteItemFromState({ itemUid: openedItem.uid, collectionUid: collection.uid }));
+      }
+      if (bootstrapDeleted && openedTab) {
+        dispatch(_closeTabs({ tabUids: [openedTab.uid], recordRecentlyClosed: false, force: true }));
+      }
     }
     throw error;
   }
 };
 
 const collectionMountPromises = new Map();
+const collectionMountGenerations = new Map();
+const collectionMountBackendGenerations = new Map();
+export const forgetCollectionMountBackendGeneration = (collectionUid) => {
+  collectionMountBackendGenerations.delete(collectionUid);
+};
+const pendingRequestSaves = new Set();
+const pendingFileModePreparations = new Map();
+let nextFileModeTransitionToken = 0;
+const getRequestSaveKey = (collectionUid, itemUid) => `${collectionUid}:${itemUid}`;
+
+const cancelPendingFileModePreparation = (collectionUid) => {
+  const preparation = pendingFileModePreparations.get(collectionUid);
+  if (preparation) preparation.cancelled = true;
+  return preparation?.done || Promise.resolve();
+};
+
+const waitForPendingFileModePreparations = async (collectionUid) => {
+  while (pendingFileModePreparations.has(collectionUid)) {
+    await pendingFileModePreparations.get(collectionUid).done;
+  }
+};
+
+export const invalidateCollectionMount = (collectionUid, { backendTeardownStarted = false } = {}) => (dispatch, getState) => {
+  const state = getState?.();
+  const collection = findCollectionByUid(state?.collections?.collections || [], collectionUid);
+  const knownGeneration = collectionMountGenerations.get(collectionUid)
+    ?? (Number.isSafeInteger(collection?.mountGeneration) ? collection.mountGeneration : 0);
+  const invalidatedGeneration = knownGeneration + 1;
+  collectionMountGenerations.set(collectionUid, invalidatedGeneration);
+  const pendingMount = collectionMountPromises.get(collectionUid);
+  if (pendingMount) pendingMount.invalidated = true;
+  cancelPendingFileModePreparation(collectionUid);
+
+  const collectionPathname = collection?.pathname || pendingMount?.collectionPathname;
+  const mountedOwner = collection?.mountBackend && Number.isSafeInteger(collection?.mountBackendGeneration)
+    ? { backend: collection.mountBackend, backendGeneration: collection.mountBackendGeneration }
+    : null;
+  let externallySettledOwner = null;
+  if (backendTeardownStarted && pendingMount) {
+    externallySettledOwner = {
+      backend: pendingMount.backend,
+      backendGeneration: pendingMount.backendGeneration + (pendingMount.backendMounted ? 1 : 0)
+    };
+  } else if (backendTeardownStarted && mountedOwner) {
+    externallySettledOwner = {
+      backend: mountedOwner.backend,
+      backendGeneration: mountedOwner.backendGeneration + 1
+    };
+  }
+
+  if (externallySettledOwner) {
+    collectionMountBackendGenerations.set(collectionUid, externallySettledOwner.backendGeneration);
+  }
+  dispatch(updateCollectionMountStatus({
+    collectionUid,
+    mountStatus: 'unmounted',
+    mountGeneration: invalidatedGeneration,
+    ...(externallySettledOwner ? {
+      mountBackend: externallySettledOwner.backend,
+      mountBackendGeneration: externallySettledOwner.backendGeneration
+    } : {}),
+    replaceMountOwner: true
+  }));
+
+  if (backendTeardownStarted) return Promise.resolve();
+
+  const abortOwner = pendingMount?.backendMounted
+    ? pendingMount
+    : mountedOwner;
+  if (abortOwner && collectionPathname) {
+    abortOwner.abortRequested = true;
+    return callIpc('renderer:abort-collection-mount', {
+      backend: abortOwner.backend,
+      collectionUid,
+      collectionPathname,
+      generation: abortOwner.backendGeneration
+    }).then(() => {
+      const settledBackendGeneration = abortOwner.backendGeneration + 1;
+      collectionMountBackendGenerations.set(collectionUid, settledBackendGeneration);
+      dispatch(updateCollectionMountStatus({
+        collectionUid,
+        mountGeneration: invalidatedGeneration,
+        mountBackend: abortOwner.backend,
+        mountBackendGeneration: settledBackendGeneration
+      }));
+    }).catch(() => {});
+  }
+  return Promise.resolve();
+};
 
 export const renameCollection = (newName, collectionUid) => (dispatch, getState) => {
   const state = getState();
@@ -330,6 +470,23 @@ export const renameCollection = (newName, collectionUid) => (dispatch, getState)
   });
 };
 
+const isFileModeSupportedItem = (item) => Boolean(item && (isItemARequest(item) || item.type === 'app'));
+
+const parseAndValidateFileModeContent = async ({ item, content, format }) => {
+  const parsedItem = await window.ipcRenderer.invoke('renderer:convert-to-json', item, content, format);
+  if (!parsedItem || typeof parsedItem !== 'object' || Array.isArray(parsedItem)) {
+    throw new Error('Invalid request content');
+  }
+
+  const parsedItemToValidate = cloneDeep(parsedItem);
+  delete parsedItemToValidate.isTransient;
+  await itemSchema.validate(parsedItemToValidate);
+  if (parsedItemToValidate.type !== item.type || !isFileModeSupportedItem(parsedItemToValidate)) {
+    throw new Error('File Mode content type does not match the open item');
+  }
+  return parsedItem;
+};
+
 export const saveRequest = (itemUid, collectionUid, silent = false) => (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
@@ -338,11 +495,19 @@ export const saveRequest = (itemUid, collectionUid, silent = false) => (dispatch
     if (!collection) {
       return reject(new Error('Collection not found'));
     }
+    if (isFileModePreparationPending(collectionUid)) {
+      return reject(new Error('Wait for File Mode to finish preparing before saving'));
+    }
 
     const collectionCopy = cloneDeep(collection);
     const item = findItemInCollection(collectionCopy, itemUid);
     if (!item) {
       return reject(new Error('Not able to locate item'));
+    }
+    if (hasCurrentRequestFileModeRaw(item)) {
+      const raw = item.draft?.raw ?? item.raw;
+      dispatch(saveFile(raw, itemUid, collectionUid, silent)).then(resolve).catch(reject);
+      return;
     }
 
     const isTransient = item.isTransient || (tempDirectory && item.pathname.startsWith(tempDirectory));
@@ -353,6 +518,11 @@ export const saveRequest = (itemUid, collectionUid, silent = false) => (dispatch
 
     const itemToSave = transformRequestToSaveToFilesystem(item);
     const { ipcRenderer } = window;
+    const saveKey = getRequestSaveKey(collectionUid, itemUid);
+    if (pendingRequestSaves.has(saveKey)) {
+      return reject(new Error('Request save is already in progress'));
+    }
+    pendingRequestSaves.add(saveKey);
 
     itemSchema
       .validate(itemToSave)
@@ -372,11 +542,13 @@ export const saveRequest = (itemUid, collectionUid, silent = false) => (dispatch
       .catch((err) => {
         toast.error(err.message || 'Failed to save request!');
         reject(err);
-      });
+      })
+      .finally(() => pendingRequestSaves.delete(saveKey));
   });
 };
 
 export const saveFile = (content, itemUid, collectionUid, silent = false) => async (dispatch, getState) => {
+  await waitForPendingFileModePreparations(collectionUid);
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
   const tempDirectory = state.collections.tempDirectories?.[collectionUid];
@@ -393,6 +565,19 @@ export const saveFile = (content, itemUid, collectionUid, silent = false) => asy
   if (!item) {
     throw new Error('Not able to locate item');
   }
+  if (pendingRequestSaves.has(getRequestSaveKey(collectionUid, itemUid))) {
+    throw new Error('Request save is already in progress');
+  }
+  if (needsRequestFileModeMaterialization(item)) {
+    throw new Error('Wait for File Mode to finish preparing before saving');
+  }
+  if (typeof item.draft?.raw === 'string'
+    && (hasCurrentRequestFileModeRaw(item)
+      || hasRequestFileModeRawProvenance(item)
+      || item.draft.fileModeRawParsed
+      || item.hasFileModeDraft)) {
+    content = item.draft.raw;
+  }
 
   const isTransient = item.isTransient || (tempDirectory && item.pathname.startsWith(tempDirectory));
   if (isTransient) {
@@ -403,67 +588,106 @@ export const saveFile = (content, itemUid, collectionUid, silent = false) => asy
   }
 
   const { ipcRenderer } = window;
+  const saveKey = getRequestSaveKey(collectionUid, itemUid);
+  pendingRequestSaves.add(saveKey);
   try {
-    if (['http-request', 'graphql-request'].includes(item?.type)) {
-      let json = await ipcRenderer.invoke('renderer:convert-to-json', item, content, collection.format);
-      delete json.isTransient;
-      await itemSchema.validate(json);
+    try {
+      if (isFileModeSupportedItem(item)) {
+        await parseAndValidateFileModeContent({
+          item,
+          content,
+          format: collection.format || DEFAULT_COLLECTION_FORMAT
+        });
+      }
+    } catch (err) {
+      if (!silent) {
+        toast.custom(<SaveFileErrorModal error={err.message} />);
+      }
+      throw err;
     }
-  } catch (err) {
-    if (!silent) {
-      toast.custom(<SaveFileErrorModal error={err.message} />);
-    }
-    throw err;
-  }
 
-  try {
-    await ipcRenderer.invoke('renderer:save-file', item.pathname, content);
-    if (!silent) {
-      toast.success('File saved successfully!');
+    try {
+      await ipcRenderer.invoke('renderer:save-file', item.pathname, content);
+      if (!silent) {
+        toast.success('File saved successfully!');
+      }
+    } catch (err) {
+      if (!silent) {
+        toast.error('Failed to save file!');
+      }
+      throw err;
     }
-  } catch (err) {
-    if (!silent) {
-      toast.error('Failed to save file!');
-    }
-    throw err;
+  } finally {
+    pendingRequestSaves.delete(saveKey);
   }
 };
 
-export const saveMultipleRequests = (items) => (dispatch, getState) => {
+export const saveMultipleRequests = (items) => async (dispatch, getState) => {
+  const collectionUids = [...new Set(items.map((item) => item.collectionUid).filter(Boolean))];
+  const pendingPreparations = collectionUids
+    .filter((collectionUid) => pendingFileModePreparations.has(collectionUid))
+    .map(waitForPendingFileModePreparations);
+  if (pendingPreparations.length > 0) await Promise.all(pendingPreparations);
+
   const state = getState();
   const { collections } = state.collections;
+  const latestItems = items.map((item) => {
+    const collection = findCollectionByUid(collections, item.collectionUid);
+    const latestItem = collection ? findItemInCollection(collection, item.uid) : null;
+    return latestItem ? { ...latestItem, collectionUid: item.collectionUid } : item;
+  });
 
-  if (items.some((item) => item.isTransient)) {
+  if (latestItems.some((item) => item.isTransient)) {
     return Promise.reject(new Error('Transient requests must be saved individually'));
   }
 
-  return new Promise((resolve, reject) => {
-    const itemsToSave = [];
-    each(items, (item) => {
-      const collection = findCollectionByUid(collections, item.collectionUid);
-      if (collection) {
-        const itemToSave = transformRequestToSaveToFilesystem(item);
-        const itemIsValid = itemSchema.validateSync(itemToSave);
-        if (itemIsValid) {
-          itemsToSave.push({
-            item: itemToSave,
-            pathname: item.pathname,
-            format: collection.format
-          });
-        }
+  const itemsToSave = [];
+  const rawItemsToSave = [];
+  const structuredSaveKeys = [];
+  each(latestItems, (item) => {
+    const collection = findCollectionByUid(collections, item.collectionUid);
+    if (collection) {
+      if (hasCurrentRequestFileModeRaw(item)) {
+        rawItemsToSave.push(item);
+        return;
       }
-    });
-
-    const { ipcRenderer } = window;
-
-    ipcRenderer
-      .invoke('renderer:save-multiple-requests', itemsToSave)
-      .then(resolve)
-      .catch((err) => {
-        toast.error('Failed to save requests!');
-        reject(err);
-      });
+      const itemToSave = transformRequestToSaveToFilesystem(item);
+      const itemIsValid = itemSchema.validateSync(itemToSave);
+      if (itemIsValid) {
+        structuredSaveKeys.push(getRequestSaveKey(item.collectionUid, item.uid));
+        itemsToSave.push({
+          item: itemToSave,
+          pathname: item.pathname,
+          format: collection.format
+        });
+      }
+    }
   });
+
+  const { ipcRenderer } = window;
+  if (structuredSaveKeys.some((saveKey) => pendingRequestSaves.has(saveKey))) {
+    throw new Error('A request save is already in progress');
+  }
+  structuredSaveKeys.forEach((saveKey) => pendingRequestSaves.add(saveKey));
+
+  try {
+    // Defer invocation so synchronous dispatch/IPC failures become settled results
+    // and cannot bypass the lock cleanup below.
+    const rawSavePromises = rawItemsToSave.map((item) => Promise.resolve().then(() => (
+      dispatch(saveFile(item.draft?.raw ?? item.raw, item.uid, item.collectionUid, true))
+    )));
+    const structuredSave = itemsToSave.length > 0
+      ? Promise.resolve().then(() => ipcRenderer.invoke('renderer:save-multiple-requests', itemsToSave))
+      : Promise.resolve();
+    const results = await Promise.allSettled([structuredSave, ...rawSavePromises]);
+    const failedSave = results.find((result) => result.status === 'rejected');
+    if (failedSave) {
+      toast.error('Failed to save requests!');
+      throw failedSave.reason;
+    }
+  } finally {
+    structuredSaveKeys.forEach((saveKey) => pendingRequestSaves.delete(saveKey));
+  }
 };
 
 export const saveCollectionRoot = (collectionUid) => (dispatch, getState) => {
@@ -701,6 +925,12 @@ export const wsConnectOnly = (item, collectionUid) => (dispatch, getState) => {
     if (!collection) {
       return reject(new Error('Collection not found'));
     }
+    let workspaceContext;
+    try {
+      workspaceContext = getActiveWsConnectionContext(state, collection);
+    } catch (error) {
+      return reject(error);
+    }
 
     let collectionCopy = cloneDeep(collection);
 
@@ -719,7 +949,7 @@ export const wsConnectOnly = (item, collectionUid) => (dispatch, getState) => {
 
     // WS connect does not run user scripts — no baseline to clear.
 
-    connectWS(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables, { connectOnly: true })
+    connectWS(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables, { connectOnly: true }, workspaceContext)
       .then(resolve)
       .catch((err) => {
         toast.error(err.message);
@@ -808,6 +1038,14 @@ export const sendRequest = (item, collectionUid) => (dispatch, getState) => {
     if (!collection) {
       return reject(new Error('Collection not found'));
     }
+    let workspaceContext;
+    try {
+      workspaceContext = item.type === 'ws-request'
+        ? getActiveWsConnectionContext(state, collection)
+        : getActiveWorkspaceContext(state);
+    } catch (error) {
+      return reject(error);
+    }
 
     if (item.response?.stream?.running && item.cancelTokenUid) {
       await dispatch(cancelRequest(item.cancelTokenUid, item, collection));
@@ -851,7 +1089,7 @@ export const sendRequest = (item, collectionUid) => (dispatch, getState) => {
     const isGrpcRequest = itemCopy.type === 'grpc-request';
     const isWsRequest = itemCopy.type === 'ws-request';
     if (isGrpcRequest) {
-      sendGrpcRequest(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables)
+      sendGrpcRequest(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables, workspaceContext)
         .then(resolve)
         .catch((err) => {
           toast.error(err.message);
@@ -859,13 +1097,13 @@ export const sendRequest = (item, collectionUid) => (dispatch, getState) => {
     } else if (isWsRequest) {
       const wsMessages = itemCopy.draft?.request?.body?.ws || itemCopy.request?.body?.ws || [];
       const wsSelectedMessageIndex = Math.max(0, wsMessages.findIndex((msg) => msg.selected));
-      sendWsRequest(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables, wsSelectedMessageIndex)
+      sendWsRequest(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables, wsSelectedMessageIndex, workspaceContext)
         .then(resolve)
         .catch((err) => {
           toast.error(err.message);
         });
     } else {
-      sendNetworkRequest(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables)
+      sendNetworkRequest(itemCopy, collectionCopy, environment, collectionCopy.runtimeVariables, workspaceContext)
         .then((response) => {
           const { requestSent, ...responseData } = response;
           // Ensure any timestamps in the response are converted to numbers
@@ -976,6 +1214,7 @@ export const runCollectionFolder
       );
 
       const { ipcRenderer } = window;
+      const workspaceContext = getActiveWorkspaceContext(getState());
       ipcRenderer
         .invoke(
           'renderer:run-collection-folder',
@@ -986,7 +1225,8 @@ export const runCollectionFolder
           recursive,
           delay,
           tags,
-          selectedRequestUids
+          selectedRequestUids,
+          workspaceContext
         )
         .then(resolve)
         .catch((err) => {
@@ -1292,17 +1532,38 @@ export const duplicateRequestAsTransient = (itemUid, collectionUid) => async (di
     settings: activeSource.settings,
     examples: activeSource.examples,
     app: activeSource.app,
-    raw: activeSource.raw
+    raw: activeSource.raw,
+    rawStructuredFingerprint: activeSource.rawStructuredFingerprint,
+    rawStructuredContentFingerprint: activeSource.rawStructuredContentFingerprint,
+    fileModeRawParsed: activeSource.fileModeRawParsed,
+    _fileModeRawProvenance: activeSource._fileModeRawProvenance
   }));
   draftSnapshot.name = duplicateName;
   draftSnapshot.seq = transientRequests.length + 1;
   draftSnapshot.raw = typeof activeSource.raw === 'string' ? activeSource.raw : '';
   const sourceHasStructuredChanges = hasStructuredRequestChanges(sourceItem);
+  const hasRawProvenance = hasRequestFileModeRawProvenance(sourceItem);
   const hasFileModeDraft = Boolean(
     typeof activeSource.raw === 'string'
     && !activeSource.rawIsTransientBootstrap
-    && (collection.fileMode || !sourceHasStructuredChanges)
+    && (collection.fileMode
+      || hasRawProvenance
+      || hasCurrentRequestFileModeRaw(sourceItem)
+      || !sourceHasStructuredChanges)
   );
+  if (hasFileModeDraft) {
+    draftSnapshot._fileModeRawProvenance = activeSource._fileModeRawProvenance || 'preserved';
+    draftSnapshot._duplicateRawMetadataDetached = true;
+    const sourceRawContentFingerprint = activeSource.rawStructuredContentFingerprint
+      ?? sourceItem.rawStructuredContentFingerprint
+      ?? (!sourceHasStructuredChanges ? getRequestFileModeContentFingerprint(sourceItem) : null);
+    if (sourceRawContentFingerprint) {
+      draftSnapshot.rawStructuredContentFingerprint = sourceRawContentFingerprint;
+    }
+    if (!sourceHasStructuredChanges) {
+      draftSnapshot.rawStructuredFingerprint ||= getRequestFileModeFingerprint(sourceItem);
+    }
+  }
 
   const bootstrap = createDuplicateRequestBootstrap({
     type: sourceItem.type,
@@ -1310,12 +1571,16 @@ export const duplicateRequestAsTransient = (itemUid, collectionUid) => async (di
     seq: draftSnapshot.seq
   });
   await itemSchema.validate(bootstrap);
+  const taskScope = getCollectionTaskScope(state, collection);
+  const taskLifecycle = createTaskLifecycle(taskUid);
 
   dispatch(
     insertTaskIntoQueue({
       uid: taskUid,
+      taskLifecycleId: taskLifecycle.lifecycleId,
       type: 'OPEN_REQUEST',
       collectionUid,
+      ...taskScope,
       itemPathname: fullPathname,
       preview: false,
       replacePreview: false,
@@ -1330,67 +1595,37 @@ export const duplicateRequestAsTransient = (itemUid, collectionUid) => async (di
     })
   );
 
-  const deleteBootstrap = async () => {
-    const cleanupResult = await ipcRenderer.invoke(
-      'renderer:delete-transient-requests',
-      [fullPathname],
-      tempDirectory
-    );
-    if (cleanupResult?.errors?.length) {
-      throw new Error(cleanupResult.errors.map((result) => result.error).join(', '));
-    }
-    const unsafeSkips = cleanupResult?.skipped?.filter((result) => result.reason !== 'File does not exist') || [];
-    if (unsafeSkips.length > 0) {
-      throw new Error(unsafeSkips.map((result) => result.reason).join(', '));
-    }
-  };
-  let cancelled = false;
-
   try {
-    await withTimeout(
-      ipcRenderer
-        .invoke('renderer:new-request', fullPathname, bootstrap)
-        .then(async () => {
-          if (cancelled) {
-            try {
-              await deleteBootstrap();
-            } catch (cleanupError) {
-              console.error('Failed to clean up late duplicated transient request:', cleanupError);
-            }
-            return;
-          }
-          await waitForTaskCompletion(getState, taskUid);
-        }),
-      10000,
+    await ipcRenderer.invoke('renderer:new-request', fullPathname, bootstrap);
+    if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(armOpenRequestTaskTimeout({ taskUid, lifecycleId: taskLifecycle.lifecycleId }));
+    }
+    requireTaskAcknowledgement(
+      await waitForTaskCompletion(taskLifecycle),
       'The duplicated request could not be opened'
     );
   } catch (err) {
+    if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(cancelTask({
+        taskUid,
+        lifecycleId: taskLifecycle.lifecycleId,
+        reason: 'duplicate write failed'
+      }));
+    }
     const latestState = getState();
     const latestCollection = findCollectionByUid(latestState.collections.collections, collectionUid);
     const openedItem = latestCollection
       ? flattenItems(latestCollection.items).find((item) => item.pathname === fullPathname)
       : null;
     const openedTab = latestState.tabs?.tabs?.find((tab) => tab.pathname === fullPathname);
-    const taskIsPending = latestState.app.taskQueue.some((task) => task.uid === taskUid);
-    if (!taskIsPending && openedItem?.isTransientDuplicate && openedTab) {
-      return;
-    }
-
-    cancelled = true;
-    dispatch(removeTaskFromQueue({ taskUid }));
     if (openedTab) {
-      await dispatch(closeTabs({ tabUids: [openedTab.uid] }));
-      const retainedCollection = findCollectionByUid(getState().collections.collections, collectionUid);
-      const retainedItem = retainedCollection
-        ? flattenItems(retainedCollection.items).find((item) => item.pathname === fullPathname)
-        : null;
-      if (retainedItem) {
-        throw err;
-      }
+      await dispatch(closeTabs({ tabUids: [openedTab.uid], recordRecentlyClosed: false })).catch((cleanupError) => {
+        console.error('Failed to close duplicated transient request tab:', cleanupError);
+      });
     }
     let bootstrapDeleted = false;
     try {
-      await deleteBootstrap();
+      await deleteTransientRequestBootstrap(ipcRenderer, fullPathname, tempDirectory);
       bootstrapDeleted = true;
     } catch (cleanupError) {
       console.error('Failed to clean up duplicated transient request:', cleanupError);
@@ -1398,7 +1633,294 @@ export const duplicateRequestAsTransient = (itemUid, collectionUid) => async (di
     if (bootstrapDeleted && openedItem) {
       dispatch(_deleteItemFromState({ itemUid: openedItem.uid, collectionUid }));
     }
+    if (bootstrapDeleted && openedTab) {
+      dispatch(_closeTabs({ tabUids: [openedTab.uid], recordRecentlyClosed: false, force: true }));
+    }
     throw err;
+  }
+};
+
+export const isFileModePreparationPending = (collectionUid) => pendingFileModePreparations.has(collectionUid);
+export const waitForFileModePreparation = waitForPendingFileModePreparations;
+
+export const cancelFileModePreparation = (collectionUid) => () => {
+  return cancelPendingFileModePreparation(collectionUid);
+};
+
+const createFileModePreparation = (desiredMode) => {
+  let finish;
+  const done = new Promise((resolve) => {
+    finish = resolve;
+  });
+  return {
+    token: nextFileModeTransitionToken += 1,
+    desiredMode,
+    cancelled: false,
+    done,
+    finish
+  };
+};
+
+const isCurrentFileModePreparation = (collectionUid, preparation) => (
+  pendingFileModePreparations.get(collectionUid) === preparation && !preparation.cancelled
+);
+
+const hasFileModeRawToParse = (item) => {
+  const activeItem = item?.draft || item;
+  return Boolean(
+    item?.draft
+    && (isItemARequest(item) || item.type === 'app')
+    && typeof activeItem.raw === 'string'
+    && !activeItem.rawIsTransientBootstrap
+    && !activeItem.fileModeRawParsed
+    && (item.hasFileModeDraft
+      || activeItem.hasFileModeDraft
+      || hasRequestFileModeRawProvenance(item)
+      || activeItem.raw !== item.raw
+      || hasCurrentRequestFileModeRaw(item))
+  );
+};
+
+export const parseRequestFromFileMode = ({ collectionUid, itemUid, isCancelled }) => async (dispatch, getState) => {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (isCancelled?.()) return;
+    const collection = findCollectionByUid(getState().collections.collections, collectionUid);
+    const item = collection ? findItemInCollection(collection, itemUid) : null;
+    if (!collection || !item || !hasFileModeRawToParse(item)) return;
+
+    const activeItem = item.draft || item;
+    const hadDraft = Boolean(item.draft);
+    const raw = activeItem.raw;
+    const format = collection.format || DEFAULT_COLLECTION_FORMAT;
+    const parsedItem = await parseAndValidateFileModeContent({ item, content: raw, format });
+    if (isCancelled?.()) return;
+
+    const latestCollection = findCollectionByUid(getState().collections.collections, collectionUid);
+    const latestItem = latestCollection ? findItemInCollection(latestCollection, itemUid) : null;
+    const latestActiveItem = latestItem?.draft || latestItem;
+    if (!latestCollection || !latestItem) return;
+    if (hadDraft && !latestItem.draft) {
+      throw new Error('Request was saved while File Mode was being parsed');
+    }
+    if (pendingRequestSaves.has(getRequestSaveKey(collectionUid, itemUid))) {
+      throw new Error('Request save is already in progress');
+    }
+    if ((latestCollection.format || DEFAULT_COLLECTION_FORMAT) !== format || latestActiveItem.raw !== raw) {
+      continue;
+    }
+
+    const parsedDraft = replaceRequestFileModeStructuredFields(latestActiveItem, parsedItem);
+    Object.assign(parsedDraft, {
+      uid: latestItem.uid,
+      pathname: latestItem.pathname,
+      raw
+    });
+    const candidate = cloneDeep({ ...latestItem, draft: parsedDraft });
+    const structuredFingerprint = getRequestFileModeFingerprint(candidate);
+    const structuredContentFingerprint = getRequestFileModeContentFingerprint(candidate);
+    if (!structuredFingerprint) throw new Error('File Mode content could not be parsed');
+    dispatch(_applyFileModeContent({
+      collectionUid,
+      itemUid,
+      parsedItem,
+      structuredFingerprint,
+      structuredContentFingerprint
+    }));
+    return raw;
+  }
+  throw new Error('File Mode content changed while it was being parsed');
+};
+
+export const materializeRequestForFileMode = ({ collectionUid, itemUid, isCancelled }) => async (dispatch, getState) => {
+  const mountGeneration = collectionMountGenerations.get(collectionUid) || 0;
+  const wasCancelled = () => (
+    isCancelled?.()
+    || (collectionMountGenerations.get(collectionUid) || 0) !== mountGeneration
+  );
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (wasCancelled()) return null;
+    if (pendingRequestSaves.has(getRequestSaveKey(collectionUid, itemUid))) {
+      throw new Error('Request save is already in progress');
+    }
+    const collection = findCollectionByUid(getState().collections.collections, collectionUid);
+    const item = collection ? findItemInCollection(collection, itemUid) : null;
+    if (!collection || !item) throw new Error('Request not found');
+    if (!needsRequestFileModeMaterialization(item)) return;
+
+    const request = transformRequestToSaveToFilesystem(item);
+    const fingerprint = getRequestFileModeFingerprint(item);
+    const contentFingerprint = getRequestFileModeContentFingerprint(item);
+    if (!fingerprint) throw new Error('Request could not be converted to File Mode');
+    const format = collection.format || DEFAULT_COLLECTION_FORMAT;
+    const activeItem = item.draft || item;
+    const hadDraft = Boolean(item.draft);
+    const rawBeforeMaterialization = activeItem.raw;
+    if (hasRequestFileModeRawProvenance(item) && !activeItem.rawIsTransientBootstrap) {
+      throw new Error('Structured changes cannot replace authored File Mode content without losing raw formatting');
+    }
+    const raw = await window.ipcRenderer.invoke('renderer:stringify-request', request, format);
+
+    if (wasCancelled()) return null;
+    const parsedRoundTrip = await parseAndValidateFileModeContent({ item, content: raw, format });
+    if (wasCancelled()) return null;
+    if (!areRequestFileModeRoundTripItemsEquivalent(request, parsedRoundTrip, format)) {
+      throw new Error('Request could not round-trip through File Mode without changing its structure');
+    }
+    if (pendingRequestSaves.has(getRequestSaveKey(collectionUid, itemUid))) {
+      throw new Error('Request save is already in progress');
+    }
+
+    const latestCollection = findCollectionByUid(getState().collections.collections, collectionUid);
+    const latestItem = latestCollection ? findItemInCollection(latestCollection, itemUid) : null;
+    if (!latestCollection || !latestItem) return null;
+    if (hadDraft && !latestItem.draft) {
+      throw new Error('Request was saved while File Mode was being prepared');
+    }
+    if ((latestCollection.format || DEFAULT_COLLECTION_FORMAT) !== format
+      || getRequestFileModeFingerprint(latestItem) !== fingerprint) {
+      continue;
+    }
+
+    const latestActiveItem = latestItem.draft || latestItem;
+    if (latestActiveItem.raw !== rawBeforeMaterialization && !latestActiveItem.rawIsTransientBootstrap) {
+      dispatch(_updateFileContent({
+        content: latestActiveItem.raw,
+        itemUid,
+        collectionUid,
+        structuredFingerprint: fingerprint,
+        structuredContentFingerprint: contentFingerprint,
+        rawProvenance: latestActiveItem._fileModeRawProvenance || 'user'
+      }));
+      return fingerprint;
+    }
+
+    dispatch(_updateFileContent({
+      content: raw,
+      itemUid,
+      collectionUid,
+      structuredFingerprint: fingerprint,
+      structuredContentFingerprint: contentFingerprint,
+      rawMatchesStructured: true,
+      rawProvenance: null
+    }));
+    return fingerprint;
+  }
+
+  throw new Error('Request changed while File Mode was being prepared');
+};
+
+export const toggleFileMode = ({ collectionUid, itemUid, desiredMode }) => async (dispatch, getState) => {
+  if (typeof desiredMode !== 'boolean') {
+    throw new Error('File Mode transition requires an explicit desired mode');
+  }
+
+  const previousPreparation = pendingFileModePreparations.get(collectionUid);
+  if (previousPreparation?.desiredMode === desiredMode && !previousPreparation.cancelled) {
+    return previousPreparation.done;
+  }
+
+  const preparation = createFileModePreparation(desiredMode);
+  if (previousPreparation) previousPreparation.cancelled = true;
+  pendingFileModePreparations.set(collectionUid, preparation);
+
+  const isCurrent = () => isCurrentFileModePreparation(collectionUid, preparation);
+  try {
+    if (previousPreparation) await previousPreparation.done;
+    if (!isCurrent()) return;
+
+    let collection = findCollectionByUid(getState().collections.collections, collectionUid);
+    if (!collection || collection.fileMode === desiredMode) return;
+
+    const collectionItems = flattenItems(collection.items);
+    if (!desiredMode
+      && collectionItems.some((item) => pendingRequestSaves.has(getRequestSaveKey(collectionUid, item.uid)))) {
+      toast.error('Wait for request saves to finish before leaving File Mode');
+      return;
+    }
+
+    if (!desiredMode) {
+      const parsedRawByItem = new Map();
+      for (let round = 0; round < 3; round += 1) {
+        if (!isCurrent()) return;
+        collection = findCollectionByUid(getState().collections.collections, collectionUid);
+        if (!collection?.fileMode) return;
+        const itemsToParse = flattenItems(collection.items).filter((item) => {
+          const raw = (item.draft || item).raw;
+          return hasFileModeRawToParse(item) && parsedRawByItem.get(item.uid) !== raw;
+        });
+        if (itemsToParse.length === 0) break;
+
+        for (const item of itemsToParse) {
+          if (!isCurrent()) return;
+          const parsedRaw = await dispatch(parseRequestFromFileMode({
+            collectionUid,
+            itemUid: item.uid,
+            isCancelled: () => !isCurrent()
+          }));
+          if (typeof parsedRaw === 'string') parsedRawByItem.set(item.uid, parsedRaw);
+        }
+      }
+
+      collection = findCollectionByUid(getState().collections.collections, collectionUid);
+      const hasUnparsedRaw = flattenItems(collection?.items || []).some((item) => {
+        const raw = (item.draft || item).raw;
+        return hasFileModeRawToParse(item) && parsedRawByItem.get(item.uid) !== raw;
+      });
+      if (hasUnparsedRaw) {
+        throw new Error('File Mode content changed while it was being parsed');
+      }
+    } else {
+      // Fingerprints avoid rematerializing an item while Redux applies the raw
+      // update synchronously, while the transition token prevents stale commits.
+      const preparedFingerprints = new Map();
+      for (let round = 0; round < 3; round += 1) {
+        if (!isCurrent()) return;
+        collection = findCollectionByUid(getState().collections.collections, collectionUid);
+        if (!collection) return;
+        const itemsToMaterialize = flattenItems(collection.items)
+          .filter((item) => needsRequestFileModeMaterialization(item)
+            && preparedFingerprints.get(item.uid) !== getRequestFileModeFingerprint(item))
+          .sort((left, right) => Number(right.uid === itemUid) - Number(left.uid === itemUid));
+        if (itemsToMaterialize.length === 0) break;
+
+        for (const item of itemsToMaterialize) {
+          if (!isCurrent()) return;
+          const fingerprint = await dispatch(materializeRequestForFileMode({
+            collectionUid,
+            itemUid: item.uid,
+            isCancelled: () => !isCurrent()
+          }));
+          if (fingerprint) preparedFingerprints.set(item.uid, fingerprint);
+        }
+      }
+
+      collection = findCollectionByUid(getState().collections.collections, collectionUid);
+      if (flattenItems(collection?.items || []).some((item) => needsRequestFileModeMaterialization(item)
+        && preparedFingerprints.get(item.uid) !== getRequestFileModeFingerprint(item))) {
+        throw new Error('Requests changed while File Mode was being prepared');
+      }
+    }
+
+    collection = findCollectionByUid(getState().collections.collections, collectionUid);
+    if (isCurrent() && collection && collection.fileMode !== desiredMode) {
+      dispatch(_toggleCollectionFileMode({
+        collectionUid,
+        fileMode: desiredMode,
+        transitionToken: preparation.token
+      }));
+    }
+  } catch {
+    if (isCurrent()) {
+      toast.error(desiredMode
+        ? 'Request could not be opened in File Mode'
+        : 'Invalid request content - fix it before leaving File Mode');
+    }
+  } finally {
+    preparation.finish();
+    if (pendingFileModePreparations.get(collectionUid) === preparation) {
+      pendingFileModePreparations.delete(collectionUid);
+    }
   }
 };
 
@@ -2185,12 +2707,19 @@ export const loadGrpcMethodsFromReflection = (item, collectionUid, url) => async
     }
 
     const { ipcRenderer } = window;
+    let workspaceContext;
+    try {
+      workspaceContext = getActiveWorkspaceContext(getState());
+    } catch (error) {
+      return reject(error);
+    }
     ipcRenderer
       .invoke('grpc:load-methods-reflection', {
         request: requestItem,
         collection: collectionCopy,
         environment,
-        runtimeVariables
+        runtimeVariables,
+        workspaceContext
       })
       .then(resolve)
       .catch(reject);
@@ -2219,8 +2748,15 @@ export const generateGrpcurlCommand = (item, collectionUid) => async (dispatch, 
     const runtimeVariables = collectionCopy.runtimeVariables;
 
     const { ipcRenderer } = window;
+    const workspaceContext = getActiveWorkspaceContext(getState());
     ipcRenderer
-      .invoke('grpc:generate-grpcurl', { request: itemCopy, collection: collectionCopy, environment, runtimeVariables })
+      .invoke('grpc:generate-grpcurl', {
+        request: itemCopy,
+        collection: collectionCopy,
+        environment,
+        runtimeVariables,
+        workspaceContext
+      })
       .then(resolve)
       .catch(reject);
   });
@@ -2850,7 +3386,7 @@ export const removeCollection = (collectionUid) => (dispatch, getState) => {
       .map((item) => item.uid);
     const tabUids = [...new Set([...openTabUids, ...transientItemUids])];
 
-    Promise.resolve(dispatch(closeTabs({ tabUids, recordRecentlyClosed: false })))
+    Promise.resolve(dispatch(closeTabs({ tabUids, recordRecentlyClosed: false, force: true })))
       .then(() => {
         const currentCollection = findCollectionByUid(getState().collections.collections, collectionUid);
         if (currentCollection && flattenItems(currentCollection.items).some((item) => item.isTransient)) {
@@ -2878,6 +3414,7 @@ export const removeCollection = (collectionUid) => (dispatch, getState) => {
 
         // Only remove from Redux if no workspaces remain
         if (!remainingWorkspaces || remainingWorkspaces.length === 0) {
+          forgetCollectionMountBackendGeneration(collectionUid);
           return waitForNextTick().then(() => {
             dispatch(_removeCollection({
               collectionUid: collectionUid
@@ -2916,7 +3453,6 @@ export const moveCollectionToWorkspace = (collectionUid) => (dispatch, getState)
     }
 
     const { ipcRenderer } = window;
-
     ipcRenderer
       .invoke('renderer:move-collection-to-workspace', {
         workspacePath: activeWorkspace.pathname,
@@ -2928,7 +3464,8 @@ export const moveCollectionToWorkspace = (collectionUid) => (dispatch, getState)
         const tabUids = getState().tabs.tabs
           .filter((tab) => tab.collectionUid === collectionUid)
           .map((tab) => tab.uid);
-        await dispatch(closeTabs({ tabUids, recordRecentlyClosed: false }));
+        await dispatch(closeTabs({ tabUids, recordRecentlyClosed: false, force: true }));
+        forgetCollectionMountBackendGeneration(collectionUid);
         dispatch(removeCollectionFromWorkspace({
           workspaceUid: activeWorkspace.uid,
           collectionLocation: collection.pathname
@@ -2939,7 +3476,7 @@ export const moveCollectionToWorkspace = (collectionUid) => (dispatch, getState)
         if (result?.newPath) {
           const openResult = await dispatch(openMultipleCollections([result.newPath], { workspacePath: activeWorkspace.pathname }));
           const reopened = (openResult?.opened || []).some(
-            (openedPath) => normalizePath(openedPath) === normalizePath(result.newPath)
+            (openedPath) => areFileSystemPathsEqual(openedPath, result.newPath)
           );
           if (!reopened) {
             throw new Error('Collection was moved into the workspace but could not be re-opened. Reload the workspace to access it.');
@@ -3088,7 +3625,7 @@ export const openScratchCollectionEvent = (uid, pathname, brunoConfig) => (dispa
   return new Promise((resolve, reject) => {
     const state = getState();
     const existingCollection = state.collections.collections.find(
-      (c) => normalizePath(c.pathname) === normalizePath(pathname)
+      (candidate) => areFileSystemPathsEqual(candidate.pathname, pathname)
     );
 
     if (existingCollection) {
@@ -3128,11 +3665,11 @@ export const openCollectionEvent = (uid, pathname, brunoConfig, options = {}) =>
     const workspaceProcessEnvVariables = activeWorkspace?.processEnvVariables || {};
 
     const existingCollection = state.collections.collections.find(
-      (c) => normalizePath(c.pathname) === normalizePath(pathname)
+      (candidate) => areFileSystemPathsEqual(candidate.pathname, pathname)
     );
 
     const isAlreadyInWorkspace = activeWorkspace?.collections?.some(
-      (c) => normalizePath(c.path) === normalizePath(pathname)
+      (candidate) => areFileSystemPathsEqual(candidate.path, pathname)
     );
 
     if (existingCollection && isAlreadyInWorkspace) {
@@ -3205,10 +3742,10 @@ export const openCollectionEvent = (uid, pathname, brunoConfig, options = {}) =>
           );
 
           if (currentWorkspace) {
-            ipcRenderer.invoke('renderer:set-collection-workspace', uid, currentWorkspace.pathname);
+            ipcRenderer.invoke('renderer:set-collection-workspace', uid, currentWorkspace.pathname || 'default').catch(() => {});
 
             const alreadyInWorkspace = currentWorkspace.collections?.some(
-              (c) => normalizePath(c.path) === normalizePath(pathname)
+              (candidate) => areFileSystemPathsEqual(candidate.path, pathname)
             );
 
             if (!alreadyInWorkspace) {
@@ -3475,65 +4012,87 @@ export const hydrateCollectionWithUiStateSnapshot = (payload) => (dispatch, getS
   });
 };
 
-export const fetchOauth2Credentials = (payload) => async (dispatch, getState) => {
-  const { request, collection, itemUid, folderUid } = payload;
-  const state = getState();
-  const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
-  const globalEnvironmentVariables = getGlobalEnvironmentVariables({ globalEnvironments, activeGlobalEnvironmentUid });
-  request.globalEnvironmentVariables = globalEnvironmentVariables;
-  return new Promise((resolve, reject) => {
-    window.ipcRenderer
-      .invoke('renderer:fetch-oauth2-credentials', { itemUid, request, collection })
-      .then(({ credentials, url, collectionUid, credentialsId, debugInfo }) => {
-        dispatch(
-          collectionAddOauth2CredentialsByUrl({
-            credentials,
-            url,
-            collectionUid,
-            credentialsId,
-            debugInfo: safeParseJSON(safeStringifyJSON(debugInfo)),
-            folderUid: folderUid || null,
-            itemUid: !folderUid ? itemUid : null
-          })
-        );
-        resolve(credentials);
-      })
-      .catch(reject);
-  });
+const captureOauth2RequestScope = (state, collection) => {
+  const workspaceContext = getActiveWorkspaceContext(state);
+  const collectionScope = getCollectionTaskScope(state, collection);
+  const switchGeneration = getWorkspaceSwitchGeneration();
+  return {
+    workspaceContext,
+    switchGeneration,
+    collectionUid: collection.uid,
+    collectionScope,
+    ipcScope: {
+      workspaceUid: workspaceContext.workspaceUid,
+      workspacePathname: workspaceContext.workspacePathname || null,
+      switchGeneration,
+      collectionUid: collection.uid,
+      collectionPathname: collectionScope.collectionPathname,
+      mountGeneration: collectionScope.mountGeneration
+    }
+  };
 };
 
-export const refreshOauth2Credentials = (payload) => async (dispatch, getState) => {
-  const { request, collection, folderUid, itemUid } = payload;
+const isOauth2RequestScopeCurrent = (state, scope) => {
+  if (getWorkspaceSwitchGeneration() !== scope.switchGeneration) return false;
+  const collection = findCollectionByUid(state.collections?.collections, scope.collectionUid);
+  return Boolean(collection && isCollectionTaskScopeCurrent(state, collection, scope.collectionScope));
+};
+
+export const OAUTH2_REQUEST_DISCARDED = Object.freeze({ discarded: true });
+
+const requestOauth2Credentials = async (channel, payload, dispatch, getState) => {
+  const { request, collection, itemUid, folderUid } = payload;
   const state = getState();
+  const scope = captureOauth2RequestScope(state, collection);
   const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
   const globalEnvironmentVariables = getGlobalEnvironmentVariables({ globalEnvironments, activeGlobalEnvironmentUid });
-  request.globalEnvironmentVariables = globalEnvironmentVariables;
-  return new Promise((resolve, reject) => {
-    window.ipcRenderer
-      .invoke('renderer:refresh-oauth2-credentials', { itemUid, request, collection })
-      .then(({ credentials, url, collectionUid, debugInfo, credentialsId }) => {
-        dispatch(
-          collectionAddOauth2CredentialsByUrl({
-            credentials,
-            url,
-            collectionUid,
-            credentialsId,
-            debugInfo: safeParseJSON(safeStringifyJSON(debugInfo)),
-            folderUid: folderUid || null,
-            itemUid: !folderUid ? itemUid : null
-          })
-        );
-        resolve(credentials);
+  const requestWithGlobalEnvironment = { ...request, globalEnvironmentVariables };
+
+  try {
+    const response = await window.ipcRenderer.invoke(channel, {
+      itemUid,
+      request: requestWithGlobalEnvironment,
+      collection,
+      workspaceContext: scope.workspaceContext,
+      requestScope: scope.ipcScope
+    });
+    if (!isOauth2RequestScopeCurrent(getState(), scope)) return OAUTH2_REQUEST_DISCARDED;
+
+    const { credentials, url, collectionUid, credentialsId, debugInfo } = response || {};
+    if (collectionUid !== scope.collectionUid) {
+      throw new Error('OAuth2 response does not match the active collection session');
+    }
+    dispatch(
+      collectionAddOauth2CredentialsByUrl({
+        credentials,
+        url,
+        collectionUid,
+        credentialsId,
+        debugInfo: safeParseJSON(safeStringifyJSON(debugInfo)),
+        folderUid: folderUid || null,
+        itemUid: !folderUid ? itemUid : null
       })
-      .catch(reject);
-  });
+    );
+    return credentials;
+  } catch (error) {
+    if (!isOauth2RequestScopeCurrent(getState(), scope)) return OAUTH2_REQUEST_DISCARDED;
+    throw error;
+  }
 };
+
+export const fetchOauth2Credentials = (payload) => async (dispatch, getState) => (
+  requestOauth2Credentials('renderer:fetch-oauth2-credentials', payload, dispatch, getState)
+);
+
+export const refreshOauth2Credentials = (payload) => async (dispatch, getState) => (
+  requestOauth2Credentials('renderer:refresh-oauth2-credentials', payload, dispatch, getState)
+);
 
 export const clearOauth2Cache = (payload) => async (dispatch, getState) => {
   const { collectionUid, url, credentialsId } = payload;
   return new Promise((resolve, reject) => {
     window.ipcRenderer
-      .invoke('clear-oauth2-cache', collectionUid, url, credentialsId)
+      .invoke('clear-oauth2-cache', collectionUid)
       .then(() => {
         dispatch(
           collectionClearOauth2CredentialsByUrlAndCredentialsId({
@@ -3606,44 +4165,124 @@ export const mountCollection
 
       const pendingMount = collectionMountPromises.get(collectionUid);
       if (pendingMount) {
-        return pendingMount;
+        if (pendingMount.invalidated) {
+          return pendingMount.promise
+            .catch(() => null)
+            .then(() => dispatch(mountCollection({
+              collectionUid,
+              collectionPathname,
+              brunoConfig,
+              skipTabRestore,
+              workspacePathname
+            })));
+        }
+        return pendingMount.promise;
       }
 
-      dispatch(updateCollectionMountStatus({ collectionUid, mountStatus: 'mounting' }));
+      const knownGeneration = collectionMountGenerations.get(collectionUid)
+        ?? (Number.isSafeInteger(existingCollection?.mountGeneration) ? existingCollection.mountGeneration : 0);
+      const mountGeneration = knownGeneration + 1;
+      collectionMountGenerations.set(collectionUid, mountGeneration);
+      const knownBackendGeneration = collectionMountBackendGenerations.get(collectionUid)
+        ?? (Number.isSafeInteger(existingCollection?.mountBackendGeneration)
+          ? existingCollection.mountBackendGeneration
+          : 1);
+      const backendGeneration = knownBackendGeneration + 1;
+      const mountWorkspaceUid = getState().workspaces?.activeWorkspaceUid || null;
       const fileCacheEnabled = getState().app?.preferences?.cache?.file?.enabled;
+      const backend = fileCacheEnabled ? 'v2' : 'v1';
+      const mountOwner = {
+        backend,
+        backendGeneration,
+        backendMounted: false,
+        mountGeneration,
+        collectionPathname,
+        abortRequested: false,
+        invalidated: false,
+        promise: null
+      };
+      const isCurrentMount = () => (
+        (collectionMountGenerations.get(collectionUid) || 0) === mountGeneration
+        && (getState().workspaces?.activeWorkspaceUid || null) === mountWorkspaceUid
+      );
+      dispatch(updateCollectionMountStatus({
+        collectionUid,
+        mountStatus: 'mounting',
+        mountGeneration,
+        mountBackend: backend,
+        replaceMountOwner: true
+      }));
       const channel = fileCacheEnabled ? 'renderer:mount-collection-v2' : 'renderer:mount-collection';
-      const mountPromise = callIpc(channel, { collectionUid, collectionPathname, brunoConfig, workspacePathname })
+      const mountPromise = callIpc(channel, {
+        collectionUid,
+        collectionPathname,
+        brunoConfig,
+        workspacePathname,
+        generation: backendGeneration
+      })
         .then(async (transientDirPath) => {
-          dispatch(updateCollectionMountStatus({ collectionUid, mountStatus: 'mounted' }));
+          mountOwner.backendMounted = true;
+          collectionMountBackendGenerations.set(collectionUid, backendGeneration);
+          if (!isCurrentMount()) throw new Error('Collection mount was superseded');
+          dispatch(updateCollectionMountStatus({
+            collectionUid,
+            mountStatus: 'mounted',
+            mountGeneration,
+            mountBackend: backend,
+            mountBackendGeneration: backendGeneration
+          }));
           dispatch(addTransientDirectory({ collectionUid, pathname: transientDirPath }));
 
           const collection = getState().collections.collections.find((c) => c.uid === collectionUid);
           if (collection?.pathname) {
             if (!skipTabRestore) {
-              await hydrateCollectionTabs(collection, dispatch, restoreTabs, null, workspacePathname);
+              await hydrateCollectionTabs(collection, dispatch, restoreTabs, null, workspacePathname, false, isCurrentMount);
+              if (!isCurrentMount()) throw new Error('Collection mount was superseded');
             }
 
             const collectionSnapshotState = await window.ipcRenderer
               .invoke('renderer:snapshot:get-collection', collection.pathname, workspacePathname)
               .catch(() => null);
+            if (!isCurrentMount()) throw new Error('Collection mount was superseded');
             await dispatch(hydrateCollectionWithUiStateSnapshot(
               collectionSnapshotState
                 ? { pathname: collection.pathname, ...collectionSnapshotState, hasSnapshotEntry: true }
                 : { pathname: collection.pathname, hasSnapshotEntry: false }
             ));
+            if (!isCurrentMount()) throw new Error('Collection mount was superseded');
           }
 
           return transientDirPath;
         })
-        .catch((error) => {
-          dispatch(updateCollectionMountStatus({ collectionUid, mountStatus: 'unmounted' }));
+        .catch(async (error) => {
+          if (mountOwner.backendMounted && !mountOwner.abortRequested) {
+            mountOwner.abortRequested = true;
+            await callIpc('renderer:abort-collection-mount', {
+              backend,
+              collectionUid,
+              collectionPathname,
+              generation: backendGeneration
+            }).catch(() => {});
+            collectionMountBackendGenerations.set(collectionUid, backendGeneration + 1);
+          }
+          const currentMountGeneration = collectionMountGenerations.get(collectionUid) || mountGeneration;
+          dispatch(updateCollectionMountStatus({
+            collectionUid,
+            ...(currentMountGeneration === mountGeneration ? { mountStatus: 'unmounted' } : {}),
+            mountGeneration: currentMountGeneration,
+            mountBackend: backend,
+            ...(mountOwner.backendMounted ? { mountBackendGeneration: backendGeneration + 1 } : {})
+          }));
           throw error;
         })
         .finally(() => {
-          collectionMountPromises.delete(collectionUid);
+          if (collectionMountPromises.get(collectionUid) === mountOwner) {
+            collectionMountPromises.delete(collectionUid);
+          }
         });
 
-      collectionMountPromises.set(collectionUid, mountPromise);
+      mountOwner.promise = mountPromise;
+      collectionMountPromises.set(collectionUid, mountOwner);
       return mountPromise;
     };
 
@@ -3818,7 +4457,7 @@ export const ensureActiveTabInCurrentWorkspace = () => (dispatch, getState) => {
  * openapi-sync tab that's about to close — collected BEFORE the close so we can
  * still read the closing tabs' collectionUids from state.
  */
-export const closeTabs = ({ tabUids, recordRecentlyClosed = true }) => async (dispatch, getState) => {
+export const closeTabs = ({ tabUids, recordRecentlyClosed = true, force = false }) => async (dispatch, getState) => {
   const { ipcRenderer } = window;
   const state = getState();
   const collections = state.collections.collections;
@@ -3858,9 +4497,12 @@ export const closeTabs = ({ tabUids, recordRecentlyClosed = true }) => async (di
   const closingOpenApiSyncCollectionUids = (state.tabs?.tabs || [])
     .filter((t) => tabUids.includes(t.uid) && t.type === 'openapi-sync' && t.collectionUid)
     .map((t) => t.collectionUid);
+  const closingOpenApiSyncScopes = closingOpenApiSyncCollectionUids.map((collectionUid) => (
+    getOpenAPISyncScopeKey(state.workspaces?.activeWorkspaceUid, collectionUid)
+  ));
 
   // Close the tabs first
-  await dispatch(_closeTabs({ tabUids, recordRecentlyClosed }));
+  await dispatch(_closeTabs({ tabUids, recordRecentlyClosed, force }));
 
   // Clear persisted scope AFTER unmount — otherwise useTrackScroll's cleanup flush
   // would rewrite scroll position to localStorage right after we cleared it.
@@ -3871,8 +4513,8 @@ export const closeTabs = ({ tabUids, recordRecentlyClosed = true }) => async (di
   await dispatch(ensureActiveTabInCurrentWorkspace());
 
   // Drop openapi-sync per-collection state (drift, storedSpec, tabUiState) for any closed openapi-sync tabs.
-  for (const collectionUid of closingOpenApiSyncCollectionUids) {
-    dispatch(clearOpenApiSyncTabState({ collectionUid }));
+  for (const scopeKey of closingOpenApiSyncScopes) {
+    dispatch(clearOpenApiSyncTabState({ scopeKey }));
   }
 
   // Delete transient files after tabs are closed
@@ -3932,10 +4574,17 @@ export const reopenClosedTab = ({ collectionUid } = {}) => async (dispatch) => {
   await dispatch(ensureActiveTabInCurrentWorkspace());
 };
 
-const waitForCollectionInStore = (getState, collectionUid, { timeoutMs = 15000, intervalMs = 50 } = {}) => {
+const waitForCollectionInStore = (
+  getState,
+  collectionUid,
+  { timeoutMs = 15000, intervalMs = 50, isCurrent = () => true } = {}
+) => {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
     const check = () => {
+      if (!isCurrent()) {
+        return resolve(null);
+      }
       const collection = findCollectionByUid(getState().collections.collections, collectionUid);
       if (collection) {
         return resolve(collection);
@@ -3948,6 +4597,8 @@ const waitForCollectionInStore = (getState, collectionUid, { timeoutMs = 15000, 
     check();
   });
 };
+
+let collectionMigrationOperationGeneration = 0;
 
 export const migrateCollectionToYml = (collectionUid) => async (dispatch, getState) => {
   const { ipcRenderer } = window;
@@ -3967,14 +4618,37 @@ export const migrateCollectionToYml = (collectionUid) => async (dispatch, getSta
   const collectionPathname = collection.pathname;
   const { workspaces } = state;
   const activeWorkspace = workspaces.workspaces.find((w) => w.uid === workspaces.activeWorkspaceUid);
+  const workspaceUid = activeWorkspace?.uid || workspaces.activeWorkspaceUid || null;
   const workspacePathname = activeWorkspace?.pathname || null;
+  const workspaceGeneration = getWorkspaceSwitchGeneration();
+  const operationGeneration = ++collectionMigrationOperationGeneration;
+  const hydrationToken = `yml-migration-${operationGeneration}`;
+  const collectionTabs = state.tabs.tabs.filter((tab) => tab.collectionUid === collectionUid);
+  const activeCollectionTab = collectionTabs.find((tab) => tab.uid === state.tabs.activeTabUid);
+  const rollbackTabs = {
+    tabs: collectionTabs.map((tab) => serializeTab(tab, collection)),
+    activeTab: serializeActiveTab(activeCollectionTab, collection)
+  };
+  const isOperationCurrent = () => operationGeneration === collectionMigrationOperationGeneration;
+  const isWorkspaceCurrent = () => {
+    const latestWorkspaces = getState().workspaces;
+    const latestActiveWorkspace = latestWorkspaces.workspaces.find(
+      (workspace) => workspace.uid === latestWorkspaces.activeWorkspaceUid
+    );
+    return getWorkspaceSwitchGeneration() === workspaceGeneration
+      && (latestActiveWorkspace?.uid || latestWorkspaces.activeWorkspaceUid || null) === workspaceUid
+      && (latestActiveWorkspace?.pathname || null) === workspacePathname;
+  };
+  const isCurrent = () => isOperationCurrent() && isWorkspaceCurrent();
 
   // The collection re-opens through the normal main:collection-opened flow, but that event
   // arrives before this thunk regains control and openCollectionEvent awaits nested IPC —
   // so poll for the collection to land in the store, then mount it (nothing else mounts a
   // freshly opened collection outside boot hydration and sidebar clicks).
   const remountReopenedCollection = async () => {
-    const reopenedCollection = await waitForCollectionInStore(getState, collectionUid);
+    if (!isCurrent()) return null;
+    const reopenedCollection = await waitForCollectionInStore(getState, collectionUid, { isCurrent });
+    if (!reopenedCollection || !isCurrent()) return null;
     await dispatch(mountCollection({
       collectionUid,
       collectionPathname: reopenedCollection.pathname,
@@ -3982,27 +4656,46 @@ export const migrateCollectionToYml = (collectionUid) => async (dispatch, getSta
       skipTabRestore: true,
       workspacePathname
     }));
+    if (!isCurrent()) return null;
+    return findCollectionByUid(getState().collections.collections, collectionUid);
   };
 
   dispatch(migrationStarted());
-  const tabUids = getState().tabs.tabs
-    .filter((tab) => tab.collectionUid === collectionUid)
-    .map((tab) => tab.uid);
-  await dispatch(closeTabs({ tabUids, recordRecentlyClosed: false }));
-  dispatch(ensureActiveTabInCurrentWorkspace());
-  // Flush the snapshot while the collection is still in the store: its entry serializes
-  // with the now-empty tab list, replacing any stale .bru tabs on disk for the active
-  // workspace. Inactive workspace entries for a shared collection are remapped in main
-  // (remapCollectionTabPaths) after the disk convert — force-flush alone cannot touch them.
-  await flushSnapshotNow(getState);
-  // Drop the collection from the store only — not from the workspace file — so it
-  // disappears from the ui during migration and comes back on reopen.
-  dispatch(_removeCollection({ collectionUid }));
+  let hydrationStarted = false;
 
   try {
-    await ipcRenderer.invoke('renderer:migrate-collection-to-yml', collectionPathname, collectionUid);
+    // Persist the populated workspace-scoped entry before closing anything. Main remaps this
+    // snapshot on success and restores it on rollback, so an empty intermediate state can
+    // never become the only durable copy of the user's tabs.
+    await flushSnapshotNow(getState);
+    if (!isCurrent()) return;
 
-    await remountReopenedCollection();
+    const tabUids = getState().tabs.tabs
+      .filter((tab) => tab.collectionUid === collectionUid)
+      .map((tab) => tab.uid);
+    try {
+      await dispatch(closeTabs({ tabUids, recordRecentlyClosed: false, force: true }));
+    } finally {
+      // Begin revision tracking after the forced close so its tombstones do not suppress
+      // rollback, while later user opens/closes and focus changes still win.
+      dispatch(startTabHydration({ collectionUid, token: hydrationToken }));
+      hydrationStarted = true;
+    }
+    if (!isCurrent()) return;
+
+    // Drop the collection from the store only — not from the workspace file — so it
+    // disappears from the ui during migration and comes back on reopen.
+    dispatch(_removeCollection({ collectionUid }));
+    // Closing tabs scheduled a debounced save. Flush after removal to clear that timer;
+    // snapshot serialization now falls back to the populated entry persisted above.
+    await flushSnapshotNow(getState);
+    if (!isCurrent()) return;
+
+    await ipcRenderer.invoke('renderer:migrate-collection-to-yml', collectionPathname, collectionUid);
+    if (!isCurrent()) return;
+
+    const remountedCollection = await remountReopenedCollection();
+    if (!remountedCollection || !isCurrent()) return;
     // Freshly created collections start collapsed; expand it back like before migration
     const migratedCollection = findCollectionByUid(getState().collections.collections, collectionUid);
     if (migratedCollection?.collapsed) {
@@ -4016,21 +4709,42 @@ export const migrateCollectionToYml = (collectionUid) => async (dispatch, getSta
     }));
     toast.success('Collection migrated to YML format successfully');
   } catch (err) {
-    const wasCancelled = getState().collectionMigration.status === 'cancelling'
-      || /migration cancelled/i.test(err?.message || '');
-    if (wasCancelled) {
-      toast('Migration cancelled');
-    } else {
-      toast.error(`Migration failed: ${err?.message || 'Unknown error'}`);
+    if (isCurrent()) {
+      const wasCancelled = getState().collectionMigration.status === 'cancelling'
+        || /migration cancelled/i.test(err?.message || '');
+      if (wasCancelled) {
+        toast('Migration cancelled');
+      } else {
+        toast.error(`Migration failed: ${err?.message || 'Unknown error'}`);
+      }
+
+      // Main restored the disk and re-opened the original collection. Remount before
+      // restoring the captured tabs so pathname-based identities resolve against the
+      // rolled-back tree. The hydration token preserves later user closes/focus changes.
+      try {
+        const remountedCollection = await remountReopenedCollection();
+        if (remountedCollection && hydrationStarted && isCurrent()) {
+          dispatch(restoreTabs({
+            collection: remountedCollection,
+            tabs: rollbackTabs.tabs,
+            activeTab: rollbackTabs.activeTab,
+            hydrationToken
+          }));
+        }
+      } catch (reopenError) {
+        if (isCurrent()) {
+          toast.error('Collection could not be reopened automatically. Please reopen it manually.');
+        }
+      }
     }
-    // Main restored the disk and re-opened the original collection; hold the locked
-    // modal open until it is back in the store so the sidebar never sits empty.
-    await remountReopenedCollection().catch(() => {
-      toast.error('Collection could not be reopened automatically. Please reopen it manually.');
-    });
     throw err;
   } finally {
-    dispatch(migrationEnded());
+    if (hydrationStarted) {
+      dispatch(cancelTabHydration({ collectionUid, token: hydrationToken }));
+    }
+    if (isOperationCurrent()) {
+      dispatch(migrationEnded());
+    }
   }
 };
 

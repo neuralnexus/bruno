@@ -53,6 +53,12 @@ const openApiSpecDialog = async (win, watcher, options = {}) => {
 
 const openApiSpec = async (win, watcher, apiSpecPath, options = {}) => {
   try {
+    const readConfig = options.workspaceConfigCoordinator
+      ? (...args) => options.workspaceConfigCoordinator.readWorkspaceConfig(...args)
+      : readWorkspaceConfig;
+    const addApiSpec = options.workspaceConfigCoordinator
+      ? (...args) => options.workspaceConfigCoordinator.addApiSpecToWorkspace(...args)
+      : addApiSpecToWorkspace;
     validateApiSpec(apiSpecPath);
 
     const uid = generateUidBasedOnHash(apiSpecPath);
@@ -61,7 +67,7 @@ const openApiSpec = async (win, watcher, apiSpecPath, options = {}) => {
       const workspaceFilePath = path.join(options.workspacePath, 'workspace.yml');
 
       if (fs.existsSync(workspaceFilePath)) {
-        const workspaceConfig = readWorkspaceConfig(options.workspacePath);
+        const workspaceConfig = readConfig(options.workspacePath);
         const specs = workspaceConfig.specs;
 
         const specName = path.basename(apiSpecPath, path.extname(apiSpecPath));
@@ -75,12 +81,12 @@ const openApiSpec = async (win, watcher, apiSpecPath, options = {}) => {
         });
 
         if (!existingSpec) {
-          await addApiSpecToWorkspace(options.workspacePath, {
+          await addApiSpec(options.workspacePath, {
             name: specName,
             path: apiSpecPath
           });
 
-          const updatedConfig = readWorkspaceConfig(options.workspacePath);
+          const updatedConfig = readConfig(options.workspacePath);
           const workspaceUid = getWorkspaceUid(options.workspacePath);
           const isDefault = workspaceUid === 'default';
           const configForClient = prepareWorkspaceConfigForClient(updatedConfig, isDefault);

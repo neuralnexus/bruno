@@ -46,12 +46,12 @@
     "@usebruno/schema": "0.7.0",
     "@usebruno/sqlite": "0.1.0",
     "about-window": "^1.15.2",
-    "adm-zip": "^0.5.16",
     "ai": "6.0.39",
     "archiver": "^7.0.1",
     "aws4-axios": "^3.3.15",
     "axios": "1.16.0",
     "axios-ntlm": "^1.4.2",
+    "buffer-crc32": "~0.2.3",
     "chai": "^4.3.7",
     "chokidar": "^3.5.3",
     "cors": "^2.8.5",
@@ -83,6 +83,7 @@
     "tough-cookie": "^6.0.0",
     "uuid": "^10.0.0",
     "workerpool": "10.0.2",
+    "yauzl": "^2.10.0",
     "yup": "^0.32.11",
     "zod": "^4.1.8"
   },
@@ -90,6 +91,7 @@
     "dmg-license": "^1.0.11"
   },
   "devDependencies": {
+    "adm-zip": "^0.5.16",
     "electron": "~37.6.1",
     "electron-builder": "^24.13.3",
     "electron-devtools-installer": "^4.0.0"

@@ -1,0 +1,30 @@
+meta {
+  name: GraphQL Lookup
+  type: graphql
+  seq: 2
+}
+
+post {
+  url: http://localhost:8081/api/graphql
+  body: graphql
+  auth: inherit
+}
+
+body:graphql {
+  query Tenant {
+    tenant {
+      id
+    }
+  }
+}
+
+body:graphql:vars {
+  {}
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+}

@@ -179,7 +179,7 @@ const buildOAuth1Auth = (config?: BrunoAuth['oauth1']): AuthOAuth1 => {
 };
 
 export const toOpenCollectionAuth = (auth?: BrunoAuth | null): Auth | undefined => {
-  if (!auth || auth.mode === 'none') {
+  if (!auth?.mode || auth.mode === 'none') {
     return undefined;
   }
 

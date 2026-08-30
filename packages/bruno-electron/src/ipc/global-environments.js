@@ -17,7 +17,13 @@ const { readWorkspaceConfig, writeWorkspaceConfig } = require('../utils/workspac
  * 3. Legacy electron store activeGlobalEnvironmentUid - migrate to per-workspace store
  * 4. null (new workspace)
  */
-const migrateActiveGlobalEnvironmentUid = async (workspacePath) => {
+const migrateActiveGlobalEnvironmentUid = async (workspacePath, workspaceConfigCoordinator = null) => {
+  const readConfig = workspaceConfigCoordinator
+    ? (...args) => workspaceConfigCoordinator.readWorkspaceConfig(...args)
+    : readWorkspaceConfig;
+  const writeConfig = workspaceConfigCoordinator
+    ? (...args) => workspaceConfigCoordinator.writeWorkspaceConfig(...args)
+    : writeWorkspaceConfig;
   // Already in per-workspace store (null means explicitly "No Environment", undefined means not set)
   const perWorkspaceUid = globalEnvironmentsStore.getActiveGlobalEnvironmentUidForWorkspace(workspacePath);
   if (perWorkspaceUid !== undefined) {
@@ -26,13 +32,13 @@ const migrateActiveGlobalEnvironmentUid = async (workspacePath) => {
 
   // Try workspace.yml
   try {
-    const config = readWorkspaceConfig(workspacePath);
+    const config = readConfig(workspacePath);
     if (config.activeEnvironmentUid) {
       const uid = config.activeEnvironmentUid;
       // Migrate to electron store
       globalEnvironmentsStore.setActiveGlobalEnvironmentUidForWorkspace(workspacePath, uid);
       // Rewrite workspace.yml without activeEnvironmentUid (generateYamlContent drops unknown fields)
-      await writeWorkspaceConfig(workspacePath, config);
+      await writeConfig(workspacePath, config);
       return uid;
     }
   } catch (error) {
@@ -49,7 +55,7 @@ const migrateActiveGlobalEnvironmentUid = async (workspacePath) => {
   return null;
 };
 
-const registerGlobalEnvironmentsIpc = (mainWindow, workspaceEnvironmentsManager) => {
+const registerGlobalEnvironmentsIpc = (mainWindow, workspaceEnvironmentsManager, workspaceConfigCoordinator = null) => {
   ipcMain.handle('renderer:create-global-environment', async (event, { uid, name, variables, color, workspaceUid, workspacePath }) => {
     try {
       // If workspace path provided, use workspace environments manager
@@ -147,7 +153,7 @@ const registerGlobalEnvironmentsIpc = (mainWindow, workspaceEnvironmentsManager)
       }
 
       const activeGlobalEnvironmentUid = workspacePath
-        ? await migrateActiveGlobalEnvironmentUid(workspacePath)
+        ? await migrateActiveGlobalEnvironmentUid(workspacePath, workspaceConfigCoordinator)
         : globalEnvironmentsStore.getActiveGlobalEnvironmentUid();
 
       return {

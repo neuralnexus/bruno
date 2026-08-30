@@ -15,6 +15,10 @@ jest.mock('../../src/ipc/network/prepare-gql-introspection-request', () => {
   });
 });
 
+jest.mock('../../src/ipc/network/workspace-context', () => ({
+  resolveRequestProcessEnv: jest.fn(() => ({ processEnvVars: {} }))
+}));
+
 describe('fetchGqlSchemaHandler - variable precedence', () => {
   beforeEach(() => {
     jest.clearAllMocks();

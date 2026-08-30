@@ -1,9 +1,18 @@
-import React, { useState, useMemo, forwardRef, useImperativeHandle, useRef } from 'react';
-import { useDispatch } from 'react-redux';
+import React, { useState, forwardRef, useImperativeHandle, useRef } from 'react';
+import { useDispatch, useStore } from 'react-redux';
 import { IconBookmark } from '@tabler/icons';
 import { addResponseExample } from 'providers/ReduxStore/slices/collections';
 import { saveRequest } from 'providers/ReduxStore/slices/collections/actions';
 import { insertTaskIntoQueue } from 'providers/ReduxStore/slices/app';
+import {
+  armOpenRequestTaskTimeout,
+  cancelTask,
+  createTaskLifecycle,
+  getCollectionTaskScope,
+  isCollectionTaskScopeCurrent,
+  isTaskLifecyclePending,
+  taskTerminalStatus
+} from 'providers/ReduxStore/middlewares/tasks/utils';
 import { uuid, formatResponse } from 'utils/common';
 import toast from 'react-hot-toast';
 import CreateExampleModal from 'components/ResponseExample/CreateExampleModal';
@@ -27,6 +36,7 @@ const getTitleText = ({ isResponseTooLarge, isStreamingResponse }) => {
 
 const ResponseBookmark = forwardRef(({ item, collection, responseSize, children }, ref) => {
   const dispatch = useDispatch();
+  const store = useStore();
   const [showSaveResponseExampleModal, setShowSaveResponseExampleModal] = useState(false);
   const response = item.response || {};
   const elementRef = useRef(null);
@@ -101,6 +111,7 @@ const ResponseBookmark = forwardRef(({ item, collection, responseSize, children 
     const existingExamples = item.draft?.examples || item.examples || [];
     const exampleIndex = existingExamples.length;
     const exampleUid = uuid();
+    const taskScope = getCollectionTaskScope(store.getState(), collection);
 
     dispatch(addResponseExample({
       itemUid: item.uid,
@@ -111,17 +122,45 @@ const ResponseBookmark = forwardRef(({ item, collection, responseSize, children 
       }
     }));
 
-    // Save the request
-    await dispatch(saveRequest(item.uid, collection.uid, true));
-
-    // Task middleware will track this and open the example in a new tab once the file is reloaded
+    const taskLifecycle = createTaskLifecycle(exampleUid);
     dispatch(insertTaskIntoQueue({
       uid: exampleUid,
+      taskLifecycleId: taskLifecycle.lifecycleId,
       type: 'OPEN_EXAMPLE',
       collectionUid: collection.uid,
+      ...taskScope,
       itemUid: item.uid,
       exampleIndex: exampleIndex
     }));
+
+    try {
+      await dispatch(saveRequest(item.uid, collection.uid, true));
+    } catch (error) {
+      if (isTaskLifecyclePending(taskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: exampleUid,
+          lifecycleId: taskLifecycle.lifecycleId,
+          reason: 'example write failed'
+        }));
+      }
+      throw error;
+    }
+
+    if (!isCollectionTaskScopeCurrent(store.getState(), collection, taskScope)) {
+      if (isTaskLifecyclePending(taskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: exampleUid,
+          lifecycleId: taskLifecycle.lifecycleId,
+          status: taskTerminalStatus.INVALIDATED,
+          reason: 'example task scope changed'
+        }));
+      }
+    } else if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(armOpenRequestTaskTimeout({
+        taskUid: exampleUid,
+        lifecycleId: taskLifecycle.lifecycleId
+      }));
+    }
 
     setShowSaveResponseExampleModal(false);
     toast.success(`Example "${name}" created successfully`);

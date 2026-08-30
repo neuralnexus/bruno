@@ -1,46 +1,64 @@
-import { useEffect } from 'react';
 import get from 'lodash/get';
 import { useTheme } from 'providers/Theme';
 import { useDispatch, useSelector } from 'react-redux';
 import CodeEditor from './CodeEditor/index';
-import { saveFile } from 'providers/ReduxStore/slices/collections/actions';
+import { saveFile, toggleFileMode } from 'providers/ReduxStore/slices/collections/actions';
 import { IconDeviceFloppy } from '@tabler/icons';
-import { toggleCollectionFileMode, updateFileContent } from 'providers/ReduxStore/slices/collections';
+import { updateFileContent } from 'providers/ReduxStore/slices/collections';
 import { usePersistedState } from 'hooks/usePersistedState';
-import { transformRequestToSaveToFilesystem } from 'utils/collections';
-import toast from 'react-hot-toast';
+import { getRequestFileModeFingerprint, needsRequestFileModeMaterialization } from 'utils/collections';
+import useFileModeMaterialization from './hooks/useFileModeMaterialization/index';
 
 const FileEditor = ({ item, collection }) => {
   const dispatch = useDispatch();
   const { displayedTheme, theme } = useTheme();
   const preferences = useSelector((state) => state.app.preferences);
   const [scroll, setScroll] = usePersistedState({ key: `file-mode-scroll-${item.uid}`, default: 0 });
-
   const content = item.draft ? item.draft.raw : item.raw || '';
+  const needsMaterialization = needsRequestFileModeMaterialization(item);
+  const { materializationError, retryMaterialization } = useFileModeMaterialization({
+    collectionUid: collection.uid,
+    itemUid: item.uid,
+    fileMode: collection.fileMode,
+    needsMaterialization
+  });
 
-  useEffect(() => {
-    if (!collection.fileMode || !item.draft?.rawIsTransientBootstrap) return;
+  if (needsMaterialization) {
+    if (materializationError) {
+      return (
+        <div
+          className="flex flex-grow flex-col items-center justify-center gap-3 text-muted"
+          data-testid="file-mode-materialization-error"
+        >
+          <div>File Mode could not prepare this item.</div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="file-mode-materialization-retry"
+              onClick={retryMaterialization}
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="file-mode-materialization-exit"
+              onClick={() => {
+                dispatch(toggleFileMode({
+                  collectionUid: collection.uid,
+                  itemUid: item.uid,
+                  desiredMode: false
+                })).catch(() => {});
+              }}
+            >
+              Exit File Mode
+            </button>
+          </div>
+        </div>
+      );
+    }
 
-    let active = true;
-    window.ipcRenderer
-      .invoke('renderer:stringify-request', transformRequestToSaveToFilesystem(item), collection.format)
-      .then((raw) => {
-        if (!active) return;
-        dispatch(updateFileContent({ content: raw, itemUid: item.uid, collectionUid: collection.uid }));
-      })
-      .catch(() => {
-        if (active) {
-          toast.error('Request could not be opened in File Mode');
-          dispatch(toggleCollectionFileMode({ collectionUid: collection.uid }));
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [collection.fileMode, collection.format, collection.uid, dispatch, item]);
-
-  if (item.draft?.rawIsTransientBootstrap) {
     return (
       <div className="flex flex-grow items-center justify-center text-muted" data-testid="file-mode-materializing">
         Preparing File Mode...
@@ -53,7 +71,8 @@ const FileEditor = ({ item, collection }) => {
       updateFileContent({
         content: value,
         itemUid: item.uid,
-        collectionUid: collection.uid
+        collectionUid: collection.uid,
+        structuredFingerprint: getRequestFileModeFingerprint(item)
       })
     );
   };
@@ -62,17 +81,21 @@ const FileEditor = ({ item, collection }) => {
 
   const onSave = () => {
     if (!hasChanges) return;
-    dispatch(saveFile(content, item?.uid, collection?.uid));
+    dispatch(saveFile(content, item?.uid, collection?.uid)).catch(() => {});
   };
 
   const _toggleFileMode = () => {
-    dispatch(toggleCollectionFileMode({ collectionUid: collection.uid }));
+    dispatch(toggleFileMode({
+      collectionUid: collection.uid,
+      itemUid: item.uid,
+      desiredMode: false
+    })).catch(() => {});
   };
 
   const editorMode = item?.type == 'js' ? 'javascript' : item?.type == 'json' ? 'javascript' : 'application/text';
 
   return (
-    <div className="flex flex-grow relative h-full">
+    <div className="flex flex-grow relative h-full" data-testid="file-mode-editor">
       <CodeEditor
         collection={collection}
         theme={displayedTheme}
@@ -86,6 +109,7 @@ const FileEditor = ({ item, collection }) => {
         onScroll={setScroll}
       />
       <IconDeviceFloppy
+        data-testid="file-mode-save"
         onClick={onSave}
         color={hasChanges ? theme.draftColor : theme.requestTabs.icon.color}
         strokeWidth={1.5}

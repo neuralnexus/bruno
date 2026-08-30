@@ -31,6 +31,14 @@ import MockResponseTab from 'components/MockServer/RequestTabs/MockResponseTab';
 import toast from 'react-hot-toast';
 import { formatIpcError } from 'utils/common/error';
 
+export const runSaveShortcut = (save) => {
+  try {
+    return Promise.resolve(save()).catch(() => undefined);
+  } catch {
+    return Promise.resolve();
+  }
+};
+
 const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUid, hasOverflow, setHasOverflow, dropdownContainerRef }) => {
   const dispatch = useDispatch();
   const { theme } = useTheme();
@@ -285,16 +293,16 @@ const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUi
       }
     } else if (tab.type === 'folder-settings') {
       if (folder) {
-        dispatch(saveFolderRoot(collection.uid, folder.uid));
+        runSaveShortcut(() => dispatch(saveFolderRoot(collection.uid, folder.uid)));
       }
     } else if (tab.type === 'collection-settings') {
-      dispatch(saveCollectionSettings(collection.uid));
+      runSaveShortcut(() => dispatch(saveCollectionSettings(collection.uid)));
     } else if (item && item.uid) {
       if (hasChanges || isItemTransientRequest(item)) {
         if (item.type === 'js' || collection.fileMode) {
-          dispatch(saveFile(item.draft?.raw ?? item.raw, tab.uid, tab.collectionUid));
+          runSaveShortcut(() => dispatch(saveFile(item.draft?.raw ?? item.raw, tab.uid, tab.collectionUid)));
         } else {
-          dispatch(saveRequest(tab.uid, tab.collectionUid));
+          runSaveShortcut(() => dispatch(saveRequest(tab.uid, tab.collectionUid)));
         }
       }
     }
