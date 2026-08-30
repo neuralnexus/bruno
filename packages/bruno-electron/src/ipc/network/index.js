@@ -30,7 +30,7 @@ const { createFormData } = require('../../utils/form-data');
 const { findItemInCollectionByPathname, sortFolder, getAllRequestsInFolderRecursively, getEnvVars, getTreePathFromCollectionToItem, mergeVars, sortByNameThenSequence } = require('../../utils/collection');
 const { getOAuth2TokenUsingAuthorizationCode, getOAuth2TokenUsingClientCredentials, getOAuth2TokenUsingPasswordCredentials, getOAuth2TokenUsingImplicitGrant, updateCollectionOauth2Credentials, clearOauth2CredentialsByCredentialsId } = require('../../utils/oauth2');
 const { preferencesUtil } = require('../../store/preferences');
-const { getProcessEnvVars } = require('../../store/process-env');
+const { resolveRequestProcessEnv } = require('./workspace-context');
 const { getBrunoConfig } = require('../../store/bruno-config');
 const Oauth2Store = require('../../store/oauth2');
 const { isRequestTagsIncluded } = require('@usebruno/common');
@@ -375,7 +375,7 @@ const configureRequest = async (
   return axiosInstance;
 };
 
-const fetchGqlSchemaHandler = async (event, endpoint, environment, _request, collection) => {
+const fetchGqlSchemaHandler = async (event, endpoint, environment, _request, collection, workspaceContext) => {
   try {
     const requestTreePath = getTreePathFromCollectionToItem(collection, _request);
     // Create a clone of the request to avoid mutating the original
@@ -391,7 +391,7 @@ const fetchGqlSchemaHandler = async (event, endpoint, environment, _request, col
     const runtimeVars = collection.runtimeVariables;
 
     // Precedence: runtimeVars > requestVariables > folderVars > envVars > collectionVariables > globalEnvironmentVars
-    const processEnvVars = getProcessEnvVars(collection.uid);
+    const { processEnvVars } = resolveRequestProcessEnv(collection.uid, workspaceContext);
     const resolvedVars = merge(
       {},
       globalEnvironmentVars,
@@ -1340,11 +1340,11 @@ const registerNetworkIpc = (mainWindow) => {
   };
 
   // handler for sending http request
-  ipcMain.handle('send-http-request', async (event, item, collection, environment, runtimeVariables) => {
+  ipcMain.handle('send-http-request', async (event, item, collection, environment, runtimeVariables, workspaceContext) => {
     let seq = 0;
     const collectionUid = collection.uid;
     const envVars = getEnvVars(environment);
-    const processEnvVars = getProcessEnvVars(collectionUid);
+    const { processEnvVars } = resolveRequestProcessEnv(collectionUid, workspaceContext);
     const response = await runRequest({ item, collection, envVars, processEnvVars, runtimeVariables, runInBackground: false });
     if (response.stream) {
       const stream = response.stream;
@@ -1382,11 +1382,11 @@ const registerNetworkIpc = (mainWindow) => {
     return response;
   });
 
-  ipcMain.handle('clear-oauth2-cache', async (event, uid, url, credentialsId) => {
+  ipcMain.handle('clear-oauth2-cache', async (event, uid) => {
     return new Promise((resolve, reject) => {
       try {
         const oauth2Store = new Oauth2Store();
-        oauth2Store.clearSessionIdOfCollection({ collectionUid: uid, url, credentialsId });
+        oauth2Store.clearSessionIdOfCollection({ collectionUid: uid });
         resolve();
       } catch (err) {
         reject(new Error('Could not clear oauth2 cache'));
@@ -1411,7 +1411,7 @@ const registerNetworkIpc = (mainWindow) => {
   ipcMain.handle('fetch-gql-schema', fetchGqlSchemaHandler);
 
   ipcMain.handle(
-    'renderer:run-collection-folder', async (event, folder, collection, environment, runtimeVariables, recursive, delay, tags, selectedRequestUids) => {
+    'renderer:run-collection-folder', async (event, folder, collection, environment, runtimeVariables, recursive, delay, tags, selectedRequestUids, workspaceContext) => {
       const collectionUid = collection.uid;
       const collectionPath = collection.pathname;
       const folderUid = folder ? folder.uid : null;
@@ -1420,7 +1420,7 @@ const registerNetworkIpc = (mainWindow) => {
       const scriptingConfig = get(brunoConfig, 'scripts', {});
       scriptingConfig.runtime = getJsSandboxRuntime(collection);
       const envVars = getEnvVars(environment);
-      const processEnvVars = getProcessEnvVars(collectionUid);
+      const { processEnvVars } = resolveRequestProcessEnv(collectionUid, workspaceContext);
       let stopRunnerExecution = false;
       let currentAbortController;
       // Tracks the outer runner item currently executing so a nested bru.runRequest

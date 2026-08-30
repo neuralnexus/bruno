@@ -10,6 +10,12 @@ const CodeMirror = jest.fn((node, options) => {
       editor._currentValue = val;
     }),
     getLine: jest.fn(() => editor._currentValue || ''),
+    getScrollInfo: jest.fn(() => ({ top: 0 })),
+    scrollTo: jest.fn(),
+    getInputField: jest.fn(() => ({ classList: { add: jest.fn() }, focus: jest.fn() })),
+    getWrapperElement: jest.fn(() => node),
+    addOverlay: jest.fn(),
+    removeOverlay: jest.fn(),
     setOption: jest.fn(),
     refresh: jest.fn(),
     off: jest.fn(),

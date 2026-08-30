@@ -10,8 +10,8 @@ const { buildTree, REQUEST_UID_PATHS } = require('./tree-builder');
 
 const COLLECTION_PATH = path.join(path.sep === '\\' ? 'C:\\' : '/', 'collections', 'my-collection');
 
-const buildSingleRequest = (relativePath, data) =>
-  buildTree(COLLECTION_PATH, new Map([[relativePath, { data, raw: '' }]])).items[0];
+const buildSingleRequest = (relativePath, data, options = {}) =>
+  buildTree(COLLECTION_PATH, new Map([[relativePath, { data, raw: '' }]]), options).items[0];
 
 const REQUEST_LIST_PATHS = [
   ['request.params', [{ name: 'q', value: '1' }, { name: 'page', value: '2' }]],
@@ -88,5 +88,18 @@ describe('buildTree — uid hydration', () => {
     const second = buildSingleRequest('echo.bru', requestWithEveryList());
 
     expect(second.request.body.ws[0].uid).not.toEqual(first.request.body.ws[0].uid);
+  });
+
+  it('uses the shared example uid cache when one is provided by the mount manager', () => {
+    const exampleUidFor = jest.fn((requestPath, index) => `${requestPath}:example:${index}`);
+    const node = buildSingleRequest('req.yml', {
+      name: 'req',
+      type: 'http-request',
+      request: {},
+      examples: [{ name: 'example', request: {}, response: {} }]
+    }, { exampleUidFor });
+
+    expect(exampleUidFor).toHaveBeenCalledWith(path.join(COLLECTION_PATH, 'req.yml'), 0);
+    expect(node.examples[0].uid).toBe(`${path.join(COLLECTION_PATH, 'req.yml')}:example:0`);
   });
 });

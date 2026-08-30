@@ -3,14 +3,12 @@ const { describe, it, expect, beforeEach } = require('@jest/globals');
 // Mock dependencies
 jest.mock('../../src/ipc/network/interpolate-vars');
 jest.mock('../../src/utils/collection');
-jest.mock('../../src/store/process-env');
 jest.mock('../../src/utils/oauth2');
 jest.mock('../../src/ipc/network/prepare-request');
 
 const prepareGrpcRequest = require('../../src/ipc/network/prepare-grpc-request');
 const interpolateVars = require('../../src/ipc/network/interpolate-vars');
 const { getEnvVars, getTreePathFromCollectionToItem } = require('../../src/utils/collection');
-const { getProcessEnvVars } = require('../../src/store/process-env');
 const { setAuthHeaders } = require('../../src/ipc/network/prepare-request');
 
 describe('prepare-grpc-request: prepareGrpcRequest', () => {
@@ -24,7 +22,6 @@ describe('prepare-grpc-request: prepareGrpcRequest', () => {
 
     getEnvVars.mockReturnValue({});
     getTreePathFromCollectionToItem.mockReturnValue([]);
-    getProcessEnvVars.mockReturnValue({});
     setAuthHeaders.mockImplementation((request) => request);
     interpolateVars.mockImplementation((request) => request);
 
@@ -63,6 +60,27 @@ describe('prepare-grpc-request: prepareGrpcRequest', () => {
   });
 
   describe('Header processing', () => {
+    it('uses the request-scoped process environment supplied by the IPC handler', async () => {
+      const processEnvVars = { WORKSPACE_ONLY: 'workspace-a' };
+
+      const result = await prepareGrpcRequest(
+        mockItem,
+        mockCollection,
+        mockEnvironment,
+        mockRuntimeVariables,
+        processEnvVars
+      );
+
+      expect(result.processEnvVars).toBe(processEnvVars);
+      expect(interpolateVars).toHaveBeenCalledWith(
+        expect.any(Object),
+        {},
+        mockRuntimeVariables,
+        processEnvVars,
+        {}
+      );
+    });
+
     it('should keep regular headers as strings', async () => {
       mockItem.request.headers = [
         { name: 'content-type', value: 'application/grpc', enabled: true },

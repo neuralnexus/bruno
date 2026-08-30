@@ -6,6 +6,7 @@ import moment from 'moment';
 import { IconCheck } from '@tabler/icons';
 import Button from 'ui/Button';
 import Help from 'components/Help';
+import { selectOpenAPISyncScopeKey } from 'providers/ReduxStore/slices/openapi-sync';
 
 const capitalize = (str) => str ? str.charAt(0).toUpperCase() + str.slice(1) : str;
 
@@ -40,9 +41,10 @@ const SUMMARY_CARDS = [
 
 const OverviewSection = ({ collection, storedSpec, collectionDrift, specDrift, remoteDrift, onTabSelect, error, onOpenSettings }) => {
   const openApiSyncConfig = collection?.brunoConfig?.openapi?.[0];
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collection.uid));
 
-  const reduxError = useSelector((state) => state.openapiSync?.collectionUpdates?.[collection.uid]?.error);
-  const specMeta = useSelector((state) => state.openapiSync?.storedSpecMeta?.[collection.uid] || null);
+  const reduxError = useSelector((state) => state.openapiSync?.collectionUpdates?.[scopeKey]?.error);
+  const specMeta = useSelector((state) => state.openapiSync?.storedSpecMeta?.[scopeKey] || null);
   const activeError = error || reduxError;
 
   const version = specMeta?.version;

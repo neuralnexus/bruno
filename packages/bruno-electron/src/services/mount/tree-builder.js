@@ -46,14 +46,14 @@ const hydrateListAt = (root, dotPath, seed, section) => {
   });
 };
 
-const hydrateRequestUuids = (data, parentUid, absolutePath) => {
+const hydrateRequestUuids = (data, parentUid, absolutePath, exampleUidFor) => {
   if (!data || typeof data !== 'object') return;
   const seed = posixifyPath(absolutePath);
   for (const [p, sec] of REQUEST_UID_PATHS) hydrateListAt(data, p, seed, sec);
   if (!Array.isArray(data.examples)) return;
   data.examples.forEach((example, i) => {
     const exSeed = `${seed}#example#${i}`;
-    example.uid = uidForSeed(exSeed);
+    example.uid = exampleUidFor ? exampleUidFor(absolutePath, i) : uidForSeed(exSeed);
     if (parentUid) example.itemUid = parentUid;
     for (const [p, sec] of EXAMPLE_UID_PATHS) hydrateListAt(example, p, exSeed, sec);
   });
@@ -117,10 +117,10 @@ const ensureFolder = (collectionPath, items, segments, uidFor) => {
   return { cursor, folder: last };
 };
 
-const buildRequestNode = (absolutePath, basename, entry, uidOverrides, uidFor) => {
+const buildRequestNode = (absolutePath, basename, entry, uidOverrides, uidFor, exampleUidFor) => {
   const uid = uidOverrides?.get(absolutePath) || uidFor(absolutePath);
   const data = entry.data || {};
-  hydrateRequestUuids(data, uid, absolutePath);
+  hydrateRequestUuids(data, uid, absolutePath, exampleUidFor);
   return {
     uid,
     name: data.name || stripExt(basename),
@@ -157,6 +157,7 @@ const buildEnvironmentNode = (collectionPath, relativePath, entry, uidFor) => {
 const buildTree = (collectionPath, parserResults, options = {}) => {
   const uidOverrides = options.uidOverrides;
   const uidFor = options.uidFor || idForAbsolutePath;
+  const exampleUidFor = options.exampleUidFor;
   const transientEntries = options.transientEntries || [];
 
   const tree = {
@@ -209,7 +210,8 @@ const buildTree = (collectionPath, parserResults, options = {}) => {
       path.basename(relativePath),
       entry,
       uidOverrides,
-      uidFor
+      uidFor,
+      exampleUidFor
     ));
   }
 
@@ -233,7 +235,8 @@ const buildTree = (collectionPath, parserResults, options = {}) => {
       path.basename(t.absolutePath),
       t,
       uidOverrides,
-      uidFor
+      uidFor,
+      exampleUidFor
     );
     node.isTransient = true;
     tree.items.push(node);

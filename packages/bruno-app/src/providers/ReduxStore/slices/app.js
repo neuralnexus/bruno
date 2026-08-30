@@ -224,6 +224,7 @@ export const appSlice = createSlice({
       state.cookies = action.payload;
     },
     insertTaskIntoQueue: (state, action) => {
+      state.taskQueue = state.taskQueue.filter((task) => task.uid !== action.payload.uid);
       state.taskQueue.push(action.payload);
     },
     removeTaskFromQueue: (state, action) => {

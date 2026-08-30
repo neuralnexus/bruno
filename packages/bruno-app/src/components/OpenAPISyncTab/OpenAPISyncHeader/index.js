@@ -15,6 +15,7 @@ import ActionIcon from 'ui/ActionIcon/index';
 import MenuDropdown from 'ui/MenuDropdown';
 import Help from 'components/Help';
 import { isHttpUrl } from 'utils/url/index';
+import { selectOpenAPISyncScopeKey } from 'providers/ReduxStore/slices/openapi-sync';
 
 const OpenAPISyncHeader = ({
   collection, spec, sourceUrl, syncStatus, onViewSpec,
@@ -23,20 +24,23 @@ const OpenAPISyncHeader = ({
 }) => {
   const sourceIsLocal = !isHttpUrl(sourceUrl);
   const canCheck = !!sourceUrl?.trim();
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collection.uid));
 
   // Resolve relative file paths to absolute for display
   const [displayPath, setDisplayPath] = useState(sourceUrl);
   useEffect(() => {
+    let current = true;
     if (sourceIsLocal && sourceUrl) {
       window.ipcRenderer.invoke('renderer:resolve-path', sourceUrl, collection.pathname)
-        .then((resolved) => setDisplayPath(resolved))
-        .catch(() => setDisplayPath(sourceUrl));
+        .then((resolved) => current && setDisplayPath(resolved))
+        .catch(() => current && setDisplayPath(sourceUrl));
     } else {
       setDisplayPath(sourceUrl);
     }
+    return () => { current = false; };
   }, [sourceUrl, sourceIsLocal, collection.pathname]);
 
-  const specMeta = useSelector((state) => state.openapiSync?.storedSpecMeta?.[collection.uid] || null);
+  const specMeta = useSelector((state) => state.openapiSync?.storedSpecMeta?.[scopeKey] || null);
   const title = specMeta?.title || spec?.info?.title || 'Unknown API';
 
   const copyUrl = async () => {

@@ -33,6 +33,16 @@ describe('prepareWsRequest: API Key Query Params', () => {
   });
 
   describe('API Key with Query Params placement', () => {
+    it('uses the request-scoped process environment supplied by the IPC handler', async () => {
+      const item = createMockItem();
+      const collection = createMockCollection();
+      const processEnvVars = { WORKSPACE_ONLY: 'workspace-a' };
+
+      const result = await prepareWsRequest(item, collection, { variables: [] }, {}, {}, processEnvVars);
+
+      expect(result.processEnvVars).toBe(processEnvVars);
+    });
+
     it('should append API key to URL when placement is queryparams', async () => {
       const item = createMockItem({
         mode: 'apikey',

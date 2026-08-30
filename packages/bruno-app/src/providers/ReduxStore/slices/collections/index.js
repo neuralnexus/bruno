@@ -1,6 +1,6 @@
 import { parseQueryParams, buildQueryString as stringifyQueryParams } from '@usebruno/common/utils';
 import { uuid } from 'utils/common';
-import { find, map, forOwn, concat, filter, each, cloneDeep, get, set, findIndex, pick } from 'lodash';
+import { find, map, forOwn, concat, filter, each, cloneDeep, get, set, findIndex } from 'lodash';
 import { createSlice } from '@reduxjs/toolkit';
 import { hexy as hexdump } from 'hexy';
 import {
@@ -14,15 +14,20 @@ import {
   findEnvironmentInCollection,
   findItemInCollection,
   findItemInCollectionByPathname,
+  FILE_MODE_STRUCTURED_FIELDS,
+  getRequestFileModeContentFingerprint,
+  hasRequestFileModeRawProvenance,
+  isDuplicateRawMetadataDetached,
   isItemAFolder,
-  isItemARequest
+  isItemARequest,
+  replaceRequestFileModeStructuredFields
 } from 'utils/collections';
 import { parsePathParams, splitOnFirst } from 'utils/url';
 import { applyScriptEnvVars, getScriptModifiedKeys } from 'utils/environments';
 import { getSubdirectoriesFromRoot } from 'utils/common/platform';
 import toast from 'react-hot-toast';
 import mime from 'mime-types';
-import path from 'utils/common/path';
+import path, { isPathWithinBasePath } from 'utils/common/path';
 import { getUniqueTagsFromItems } from 'utils/collections/index';
 import { DEFAULT_HTTP_ITEM_SETTINGS } from '@usebruno/common';
 import { getDataTypeFromValue } from '@usebruno/common/utils';
@@ -32,6 +37,7 @@ import * as mockResponseEditorReducers from './mockResponseEditorReducers';
 const FILE_DERIVED_REQUEST_FIELDS = [
   'name',
   'type',
+  'description',
   'seq',
   'tags',
   'request',
@@ -57,6 +63,56 @@ const FILE_DERIVED_FOLDER_FIELDS = [
   'root'
 ];
 
+const replaceFieldsInPlace = (target, source, fields) => {
+  fields.forEach((field) => delete target[field]);
+  fields.forEach((field) => {
+    if (Object.prototype.hasOwnProperty.call(source || {}, field)) {
+      target[field] = cloneDeep(source[field]);
+    }
+  });
+};
+
+const replaceDerivedFields = (existing, updated, fields) => {
+  const merged = { ...existing };
+  replaceFieldsInPlace(merged, updated, fields);
+  return merged;
+};
+
+const shouldPreserveRawDraft = (item, diskItem) => (
+  hasRequestFileModeRawProvenance(item)
+  && (typeof diskItem?.raw !== 'string' || item.draft.raw !== diskItem.raw)
+);
+
+const TRANSIENT_WATCHER_SAFE_FIELDS = [
+  'filename',
+  'pathname',
+  'partial',
+  'loading',
+  'size',
+  'error'
+];
+
+const shouldPreserveRestoredTransient = (item) => Boolean(
+  item?.isTransient && (item.isTransientDuplicate || item.draft)
+);
+
+const mergeRestoredTransientWatcherState = (item, watcherItem = {}) => {
+  const merged = { ...item };
+  TRANSIENT_WATCHER_SAFE_FIELDS.forEach((field) => {
+    if (Object.prototype.hasOwnProperty.call(watcherItem, field)) {
+      merged[field] = cloneDeep(watcherItem[field]);
+    }
+  });
+  merged.isTransient = true;
+  return merged;
+};
+
+const clearDuplicateRawMetadataDetached = (item) => {
+  if (!item) return;
+  delete item._duplicateRawMetadataDetached;
+  if (item.draft) delete item.draft._duplicateRawMetadataDetached;
+};
+
 // Derive from the config on disk only — never keep a previous collection.format.
 // After a migrate-to-yml followed by a git revert to bru, a stale 'yml' would hide
 // the "Convert to YML" action forever.
@@ -71,12 +127,16 @@ const mergeTreeItems = (existingItems, newItems) => {
     if (item && item.uid) existingByUid.set(item.uid, item);
   }
 
-  return newItems.map((newItem) => {
+  const mergedItems = newItems.map((newItem) => {
     const existing = existingByUid.get(newItem.uid);
     if (!existing) return newItem;
 
+    if (shouldPreserveRestoredTransient(existing)) {
+      return mergeRestoredTransientWatcherState(existing, newItem);
+    }
+
     if (newItem.type === 'folder') {
-      const merged = { ...existing, ...pick(newItem, FILE_DERIVED_FOLDER_FIELDS) };
+      const merged = replaceDerivedFields(existing, newItem, FILE_DERIVED_FOLDER_FIELDS);
       merged.items = mergeTreeItems(existing.items, newItem.items || []);
       return merged;
     }
@@ -84,21 +144,38 @@ const mergeTreeItems = (existingItems, newItems) => {
     // seq-only change (reorder) — keep everything else, including the draft
     if (areItemsTheSameExceptSeqUpdate(existing, newItem)) {
       const merged = { ...existing, seq: newItem.seq };
+      if (Object.prototype.hasOwnProperty.call(newItem, 'raw')) {
+        merged.raw = newItem.raw;
+      }
       if (merged.draft) {
+        const preserveRawDraft = shouldPreserveRawDraft(existing, newItem);
         merged.draft = { ...merged.draft, seq: newItem.seq };
-        if (areItemsTheSameExceptSeqUpdate(merged.draft, newItem)) {
+        if (!preserveRawDraft && areItemsTheSameExceptSeqUpdate(merged.draft, newItem)) {
           merged.draft = null;
         }
       }
+      if (!merged.draft) delete merged._duplicateRawMetadataDetached;
       return merged;
     }
 
-    const merged = { ...existing, ...pick(newItem, FILE_DERIVED_REQUEST_FIELDS) };
+    const merged = replaceDerivedFields(existing, newItem, FILE_DERIVED_REQUEST_FIELDS);
     // only drop the draft if it matches what's on disk — user may still be typing
     const draftMatchesFile = existing.draft && areItemsTheSameExceptSeqUpdate(existing.draft, newItem);
-    merged.draft = draftMatchesFile ? null : (existing.draft || null);
+    merged.draft = draftMatchesFile && !shouldPreserveRawDraft(existing, newItem)
+      ? null
+      : (existing.draft || null);
+    if (!merged.draft) delete merged._duplicateRawMetadataDetached;
     return merged;
   });
+
+  const newItemUids = new Set(newItems.map((item) => item?.uid).filter(Boolean));
+  for (const existingItem of existingItems) {
+    if (existingItem?.isTransient && !newItemUids.has(existingItem.uid)) {
+      mergedItems.push(existingItem);
+    }
+  }
+
+  return mergedItems;
 };
 
 // gRPC status code meanings
@@ -201,6 +278,7 @@ const initialState = {
   collectionSortOrder: 'default',
   activeConnections: [],
   tempDirectories: {},
+  mountGenerations: {},
   saveTransientRequestModals: [],
   mockResponseEditors: {}
 };
@@ -282,8 +360,32 @@ export const collectionsSlice = createSlice({
       }
     },
     updateCollectionMountStatus: (state, action) => {
-      const collection = findCollectionByUid(state.collections, action.payload.collectionUid);
+      const { collectionUid, mountGeneration, replaceMountOwner } = action.payload;
+      const hasMountGeneration = mountGeneration !== undefined && mountGeneration !== null;
+      const currentMountGeneration = state.mountGenerations?.[collectionUid];
+      if (hasMountGeneration
+        && currentMountGeneration !== undefined
+        && currentMountGeneration !== mountGeneration
+        && !replaceMountOwner) {
+        return;
+      }
+
+      if (hasMountGeneration) {
+        state.mountGenerations ||= {};
+        state.mountGenerations[collectionUid] = mountGeneration;
+      }
+
+      const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
+        if (hasMountGeneration) {
+          collection.mountGeneration = mountGeneration;
+        }
+        if (action.payload.mountBackend) {
+          collection.mountBackend = action.payload.mountBackend;
+        }
+        if (Number.isSafeInteger(action.payload.mountBackendGeneration)) {
+          collection.mountBackendGeneration = action.payload.mountBackendGeneration;
+        }
         if (action.payload.mountStatus) {
           collection.mountStatus = action.payload.mountStatus;
         }
@@ -337,6 +439,7 @@ export const collectionsSlice = createSlice({
     },
     removeCollection: (state, action) => {
       state.collections = filter(state.collections, (c) => c.uid !== action.payload.collectionUid);
+      if (state.tempDirectories) delete state.tempDirectories[action.payload.collectionUid];
     },
     sortCollections: (state, action) => {
       state.collectionSortOrder = action.payload.order;
@@ -869,13 +972,8 @@ export const collectionsSlice = createSlice({
         const item = findItemInCollection(collection, action.payload.itemUid);
 
         if (item && item.draft) {
-          item.request = item.draft.request;
-          if (item.draft.settings) {
-            item.settings = item.draft.settings;
-          }
-          if (item.draft.app) {
-            item.app = item.draft.app;
-          }
+          replaceFieldsInPlace(item, item.draft, FILE_MODE_STRUCTURED_FIELDS);
+          clearDuplicateRawMetadataDetached(item);
           item.draft = null;
         }
       }
@@ -887,6 +985,7 @@ export const collectionsSlice = createSlice({
         const item = findItemInCollection(collection, action.payload.itemUid);
 
         if (item && item.draft) {
+          clearDuplicateRawMetadataDetached(item);
           item.draft = null;
         }
       }
@@ -2895,6 +2994,115 @@ export const collectionsSlice = createSlice({
       delete collection._scriptEnvBaseline;
       delete collection._scriptCollVarBaseline;
     },
+    restoreDuplicatedRequest: (state, action) => {
+      const {
+        collectionUid,
+        itemPathname,
+        logicalParentUid,
+        logicalSourceItemUid,
+        hasFileModeDraft,
+        draftSnapshot
+      } = action.payload;
+      const collection = findCollectionByUid(state.collections, collectionUid);
+      if (!collection) return;
+
+      const item = findItemInCollectionByPathname(collection, itemPathname);
+      if (!item?.isTransient) return;
+
+      const targetIdentity = {
+        uid: item.uid,
+        name: draftSnapshot.name,
+        seq: item.seq,
+        filename: item.filename,
+        pathname: item.pathname,
+        isTransient: true
+      };
+      Object.assign(item, cloneDeep(draftSnapshot), targetIdentity, {
+        raw: draftSnapshot.raw,
+        isTransientDuplicate: true,
+        logicalParentUid,
+        logicalSourceItemUid,
+        hasFileModeDraft
+      });
+      if (hasFileModeDraft) {
+        delete item.rawIsTransientBootstrap;
+        item._fileModeRawProvenance = 'preserved';
+      } else {
+        // The structured snapshot is newer than its raw source. Reuse the
+        // bootstrap marker so File Mode materializes current Redux state first.
+        item.rawIsTransientBootstrap = true;
+        delete item._fileModeRawProvenance;
+        delete item._duplicateRawMetadataDetached;
+      }
+
+      const draft = cloneDeep(draftSnapshot);
+      draft.uid = item.uid;
+      draft.name = item.name;
+      draft.seq = item.seq;
+      draft.filename = item.filename;
+      draft.pathname = item.pathname;
+      draft.isTransient = true;
+      if (hasFileModeDraft) {
+        delete draft.rawIsTransientBootstrap;
+        draft._fileModeRawProvenance = 'preserved';
+      } else {
+        draft.rawIsTransientBootstrap = true;
+        delete draft._fileModeRawProvenance;
+        delete draft._duplicateRawMetadataDetached;
+      }
+      delete draft.draft;
+      each(item.examples, (example) => (example.itemUid = item.uid));
+      each(draft.examples, (example) => (example.itemUid = item.uid));
+
+      item.draft = draft;
+      if (hasFileModeDraft
+        && !isDuplicateRawMetadataDetached(item)
+        && typeof draft.rawStructuredContentFingerprint !== 'string') {
+        const contentFingerprint = getRequestFileModeContentFingerprint(item);
+        if (contentFingerprint) {
+          item.rawStructuredContentFingerprint = contentFingerprint;
+          item.draft.rawStructuredContentFingerprint = contentFingerprint;
+        }
+      }
+    },
+    restoreTransientRequest: (state, action) => {
+      const { collectionUid, itemPathname, draftSnapshot } = action.payload;
+      const collection = findCollectionByUid(state.collections, collectionUid);
+      if (!collection) return;
+
+      const item = findItemInCollectionByPathname(collection, itemPathname);
+      if (!item?.isTransient) return;
+
+      const targetIdentity = {
+        uid: item.uid,
+        name: draftSnapshot.name,
+        seq: item.seq,
+        filename: item.filename,
+        pathname: item.pathname,
+        isTransient: true
+      };
+      const restoredSnapshot = {
+        ...cloneDeep(item),
+        ...cloneDeep(draftSnapshot),
+        request: { ...cloneDeep(item.request), ...cloneDeep(draftSnapshot.request) }
+      };
+      Object.assign(item, restoredSnapshot, targetIdentity);
+      item.rawIsTransientBootstrap = true;
+      delete item.isTransientDuplicate;
+      delete item.logicalParentUid;
+      delete item.logicalSourceItemUid;
+      delete item.hasFileModeDraft;
+      delete item._duplicateRawMetadataDetached;
+
+      const draft = cloneDeep(restoredSnapshot);
+      Object.assign(draft, targetIdentity);
+      draft.rawIsTransientBootstrap = true;
+      delete draft._duplicateRawMetadataDetached;
+      delete draft.draft;
+      each(item.examples, (example) => (example.itemUid = item.uid));
+      each(draft.examples, (example) => (example.itemUid = item.uid));
+      item.draft = draft;
+    },
     collectionAddFileEvent: (state, action) => {
       const file = action.payload.file;
       const isCollectionRoot = file.meta.collectionRoot ? true : false;
@@ -2926,9 +3134,9 @@ export const collectionsSlice = createSlice({
         const dirname = path.dirname(file.meta.pathname);
 
         const tempDirectory = state.tempDirectories?.[file.meta.collectionUid];
-        const isTransientFile = tempDirectory && file.meta.pathname.startsWith(tempDirectory);
+        const isTransientFile = tempDirectory && isPathWithinBasePath(tempDirectory, file.meta.pathname);
 
-        const subDirectories = getSubdirectoriesFromRoot(collection.pathname, dirname);
+        const subDirectories = isTransientFile ? [] : getSubdirectoriesFromRoot(collection.pathname, dirname);
         let currentPath = collection.pathname;
         let currentSubItems = collection.items;
         for (const directoryName of subDirectories) {
@@ -2952,33 +3160,46 @@ export const collectionsSlice = createSlice({
           currentSubItems = childItem.items;
         }
 
-        if (file.meta.name != 'folder.bru' && !currentSubItems.find((f) => f.name === file.meta.name)) {
+        if (file.meta.name != 'folder.bru') {
           // this happens when you rename a file
           // the add event might get triggered first, before the unlink event
           // this results in duplicate uids causing react renderer to go mad
-          const currentItem = find(currentSubItems, (i) => i.uid === file.data.uid);
+          const currentItem = find(currentSubItems, (i) => (
+            i.uid === file.data.uid || i.pathname === file.meta.pathname
+          ));
           if (currentItem) {
-            currentItem.name = file.data.name;
-            currentItem.type = file.data.type;
-            currentItem.seq = file.data.seq;
-            currentItem.tags = file.data.tags;
-            currentItem.request = mergeRequestWithPreservedUids(currentItem.request, file.data.request);
-            currentItem.filename = file.meta.name;
-            currentItem.pathname = file.meta.pathname;
-            currentItem.raw = file.data.raw;
-            currentItem.settings = file.data.settings;
-            currentItem.examples = file.data.examples;
-            currentItem.draft = null;
-            currentItem.partial = file.partial;
-            currentItem.loading = file.loading;
-            currentItem.size = file.size;
-            currentItem.error = file.error;
-            currentItem.isTransient = isTransientFile;
+            if (isTransientFile && shouldPreserveRestoredTransient(currentItem)) {
+              Object.assign(currentItem, mergeRestoredTransientWatcherState(currentItem, {
+                filename: file.meta.name,
+                pathname: file.meta.pathname,
+                partial: file.partial,
+                loading: file.loading,
+                size: file.size,
+                error: file.error
+              }));
+            } else {
+              const existingRequest = currentItem.request;
+              replaceFieldsInPlace(currentItem, file.data, FILE_MODE_STRUCTURED_FIELDS);
+              if (Object.prototype.hasOwnProperty.call(file.data, 'request')) {
+                currentItem.request = mergeRequestWithPreservedUids(existingRequest, file.data.request);
+              }
+              currentItem.filename = file.meta.name;
+              currentItem.pathname = file.meta.pathname;
+              currentItem.raw = file.data.raw;
+              currentItem.draft = null;
+              currentItem.partial = file.partial;
+              currentItem.loading = file.loading;
+              currentItem.size = file.size;
+              currentItem.error = file.error;
+              currentItem.isTransient = isTransientFile;
+              clearDuplicateRawMetadataDetached(currentItem);
+            }
           } else {
             currentSubItems.push({
               uid: file.data.uid,
               name: file.data.name,
               type: file.data.type,
+              description: file.data.description,
               seq: file.data.seq,
               tags: file.data.tags,
               request: file.data.request,
@@ -3007,7 +3228,7 @@ export const collectionsSlice = createSlice({
       if (collection) {
         // Check if this directory is in a temp directory (transient request)
         const tempDirectory = state.tempDirectories?.[dir.meta.collectionUid];
-        const isTransientDir = tempDirectory && dir.meta.pathname.startsWith(tempDirectory);
+        const isTransientDir = tempDirectory && isPathWithinBasePath(tempDirectory, dir.meta.pathname);
 
         const subDirectories = getSubdirectoriesFromRoot(collection.pathname, dir.meta.pathname);
         let currentPath = collection.pathname;
@@ -3068,59 +3289,53 @@ export const collectionsSlice = createSlice({
         const item = findItemInCollection(collection, file.data.uid);
 
         if (item) {
+          const tempDirectory = state.tempDirectories?.[file.meta.collectionUid];
+          const isTransientFile = tempDirectory && isPathWithinBasePath(tempDirectory, file.meta.pathname);
+          if (isTransientFile && shouldPreserveRestoredTransient(item)) {
+            Object.assign(item, mergeRestoredTransientWatcherState(item, {
+              filename: file.meta.name,
+              pathname: file.meta.pathname,
+              partial: file.partial,
+              loading: file.loading,
+              size: file.size,
+              error: file.error
+            }));
+            return;
+          }
+
+          const preserveRawDraft = shouldPreserveRawDraft(item, file.data);
+          const draftRawMatchesFile = typeof item.draft?.raw === 'string' && item.draft.raw === file.data.raw;
           item.partial = file.partial;
           item.error = file.error;
           item.loading = file.loading;
-          if (item.request) {
-            if (areItemsTheSameExceptSeqUpdate(item, file.data)) {
-              // whenever a user attempts to sort a req within the same folder
-              // the seq is updated, but everything else remains the same
-              // we don't want to lose the draft in this case
-              item.seq = file.data.seq;
-              item.raw = file.data.raw;
-              if (item?.draft) {
-                item.draft.seq = file.data.seq;
-              }
-              if (item?.draft && areItemsTheSameExceptSeqUpdate(item?.draft, file.data)) {
-                item.draft = null;
-              }
-            } else {
-              item.name = file.data.name;
-              item.type = file.data.type;
-              item.seq = file.data.seq;
-              item.tags = file.data.tags;
-              item.request = mergeRequestWithPreservedUids(item.request, file.data.request);
-              item.settings = file.data.settings;
-              item.examples = file.data.examples;
-              item.app = file.data.app ? { ...file.data.app } : null;
-              item.filename = file.meta.name;
-              item.pathname = file.meta.pathname;
-              item.raw = file.data.raw;
-              item.size = file.size;
-              // Only clear draft if it matches the file content
-              // This preserves characters typed during autosave
-              // The raw comparison is guarded so an undefined === undefined match
-              // (when neither side has raw content) does not wipe a genuine draft
-              const draftRawMatchesFile = item.draft?.raw !== undefined && item.draft.raw === file.data.raw;
-              if (item.draft && (areItemsTheSameExceptSeqUpdate(item.draft, file.data) || draftRawMatchesFile)) {
-                item.draft = null;
-              }
+          if (areItemsTheSameExceptSeqUpdate(item, file.data)) {
+            // Reordering only updates disk metadata. Keep authored raw and all
+            // structured draft fields intact while applying the new sequence.
+            item.seq = file.data.seq;
+            item.raw = file.data.raw;
+            if (item.draft) {
+              item.draft.seq = file.data.seq;
+            }
+            if (item.draft
+              && !preserveRawDraft
+              && areItemsTheSameExceptSeqUpdate(item.draft, file.data)) {
+              item.draft = null;
+              clearDuplicateRawMetadataDetached(item);
             }
           } else {
-            item.name = file.data.name;
-            item.type = file.data.type;
-            item.seq = file.data.seq;
-            item.tags = file.data.tags;
-            item.request = mergeRequestWithPreservedUids(item.request, file.data.request);
-            item.settings = file.data.settings;
-            item.examples = file.data.examples;
-            item.app = file.data.app ? { ...file.data.app } : null;
+            const existingRequest = item.request;
+            replaceFieldsInPlace(item, file.data, FILE_MODE_STRUCTURED_FIELDS);
+            if (Object.prototype.hasOwnProperty.call(file.data, 'request')) {
+              item.request = mergeRequestWithPreservedUids(existingRequest, file.data.request);
+            }
             item.filename = file.meta.name;
             item.pathname = file.meta.pathname;
             item.raw = file.data.raw;
             item.size = file.size;
-            if (!item.draft || item.draft.raw === file.data.raw) {
+            if (item.draft && (draftRawMatchesFile
+              || (!preserveRawDraft && areItemsTheSameExceptSeqUpdate(item.draft, file.data)))) {
               item.draft = null;
+              clearDuplicateRawMetadataDetached(item);
             }
           }
         }
@@ -3568,10 +3783,10 @@ export const collectionsSlice = createSlice({
       }
     },
     toggleCollectionFileMode: (state, action) => {
-      const { collectionUid } = action.payload;
+      const { collectionUid, fileMode } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
-      if (collection) {
-        collection.fileMode = !collection.fileMode;
+      if (collection && typeof fileMode === 'boolean') {
+        collection.fileMode = fileMode;
       }
     },
     updateFileContent: (state, action) => {
@@ -3585,8 +3800,64 @@ export const collectionsSlice = createSlice({
             item.draft = cloneDeep(item);
           }
           item.draft.raw = action.payload.content;
+          clearDuplicateRawMetadataDetached(item);
+          if (action.payload.structuredFingerprint) {
+            item.draft.rawStructuredFingerprint = action.payload.structuredFingerprint;
+            const contentFingerprint = action.payload.structuredContentFingerprint
+              || getRequestFileModeContentFingerprint(item);
+            if (contentFingerprint) {
+              item.draft.rawStructuredContentFingerprint = contentFingerprint;
+            }
+          }
+          if (action.payload.rawMatchesStructured) {
+            item.draft.fileModeRawParsed = true;
+          } else {
+            delete item.draft.fileModeRawParsed;
+          }
+          if (Object.prototype.hasOwnProperty.call(action.payload, 'rawProvenance')) {
+            if (action.payload.rawProvenance) {
+              item.draft._fileModeRawProvenance = action.payload.rawProvenance;
+            } else {
+              delete item.draft._fileModeRawProvenance;
+            }
+          } else if (action.payload.rawMatchesStructured) {
+            delete item.draft._fileModeRawProvenance;
+          } else {
+            item.draft._fileModeRawProvenance = 'user';
+          }
+          delete item.draft.rawIsTransientBootstrap;
         }
       }
+    },
+    applyFileModeContent: (state, action) => {
+      const collection = findCollectionByUid(state.collections, action.payload.collectionUid);
+      const item = collection ? findItemInCollection(collection, action.payload.itemUid) : null;
+      if (!item) return;
+
+      const activeItem = item.draft || item;
+      const raw = activeItem.raw;
+      const preserveDuplicateMetadata = isDuplicateRawMetadataDetached(item);
+      const duplicateName = activeItem.name;
+      const duplicateSequence = activeItem.seq;
+      item.draft = replaceRequestFileModeStructuredFields(activeItem, action.payload.parsedItem);
+      Object.assign(item.draft, {
+        uid: item.uid,
+        pathname: item.pathname,
+        raw,
+        rawStructuredFingerprint: action.payload.structuredFingerprint,
+        fileModeRawParsed: true
+      });
+      if (preserveDuplicateMetadata) {
+        item.draft.name = duplicateName;
+        item.draft.seq = duplicateSequence;
+        item.draft._duplicateRawMetadataDetached = true;
+      }
+      const contentFingerprint = action.payload.structuredContentFingerprint
+        || getRequestFileModeContentFingerprint(item);
+      if (contentFingerprint) {
+        item.draft.rawStructuredContentFingerprint = contentFingerprint;
+      }
+      delete item.draft.rawIsTransientBootstrap;
     },
     collectionLoadedFromTree: (state, action) => {
       const { collectionUid, tree } = action.payload;
@@ -3606,7 +3877,7 @@ export const collectionsSlice = createSlice({
       if (tempDirectory) {
         const annotateTransient = (items) => {
           for (const item of items) {
-            if (item.pathname && item.pathname.startsWith(tempDirectory)) {
+            if (isPathWithinBasePath(tempDirectory, item.pathname)) {
               item.isTransient = true;
             }
             if (item.type === 'folder' && Array.isArray(item.items)) {
@@ -3949,6 +4220,9 @@ export const collectionsSlice = createSlice({
     addTransientDirectory: (state, action) => {
       state.tempDirectories[action.payload.collectionUid] = action.payload.pathname;
     },
+    removeTransientDirectory: (state, action) => {
+      if (state.tempDirectories) delete state.tempDirectories[action.payload.collectionUid];
+    },
     addSaveTransientRequestModal: (state, action) => {
       const { item, collection, closeAfterSave = false } = action.payload;
       // Avoid duplicates - check if this item is already in the array
@@ -4136,6 +4410,8 @@ export const {
   scriptUpdateCollectionVars,
   setScriptCollVarBaseline,
   _clearScriptCollectionBaselines,
+  restoreDuplicatedRequest,
+  restoreTransientRequest,
   updateCollectionAuthMode,
   updateCollectionAuth,
   updateCollectionRequestScript,
@@ -4164,6 +4440,7 @@ export const {
   updateFolderDocs,
   toggleCollectionFileMode,
   updateFileContent,
+  applyFileModeContent,
   updateAppCode,
   toggleAppMode,
   appSetRuntimeVariable,
@@ -4230,6 +4507,7 @@ export const {
   cancelMockResponseEditorEdit,
   removeMockResponseEditor,
   addTransientDirectory,
+  removeTransientDirectory,
   addSaveTransientRequestModal,
   removeSaveTransientRequestModal,
   clearAllSaveTransientRequestModals

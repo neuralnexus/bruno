@@ -350,7 +350,7 @@ const collectSiblingScripts = (collection, currentItem, scriptType, maxCount = 3
   const all = flattenItems(collection.items || []);
   const out = [];
   for (const it of all) {
-    if (!isItemARequest(it)) continue;
+    if (!isItemARequest(it) || it.isTransient) continue;
     if (currentItem && it.uid === currentItem.uid) continue;
 
     const req = it.draft ? it.draft.request : it.request;

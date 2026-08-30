@@ -11,6 +11,7 @@ import StatusBadge from 'ui/StatusBadge';
 import ConfirmSyncModal from '../ConfirmSyncModal';
 import SyncReviewPage from '../SyncReviewPage';
 import useSyncFlow from '../hooks/useSyncFlow';
+import { selectOpenAPISyncScopeKey } from 'providers/ReduxStore/slices/openapi-sync';
 
 const SpecStatusSection = ({
   collection, sourceUrl,
@@ -20,7 +21,8 @@ const SpecStatusSection = ({
   onCheck, onOpenSettings
 }) => {
   const openApiSyncConfig = collection?.brunoConfig?.openapi?.[0];
-  const lastCheckedAt = useSelector((state) => state.openapiSync?.collectionUpdates?.[collection.uid]?.lastChecked);
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collection.uid));
+  const lastCheckedAt = useSelector((state) => state.openapiSync?.collectionUpdates?.[scopeKey]?.lastChecked);
 
   const {
     isSyncing, showConfirmModal, confirmGroups,

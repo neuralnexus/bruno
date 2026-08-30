@@ -4,12 +4,27 @@ import find from 'lodash/find';
 import last from 'lodash/last';
 import { uuid } from 'utils/common';
 import { isActiveTab as checkIsActiveTab, deserializeTab } from 'utils/snapshot';
+import { cancelTabHydration, startTabHydration } from './tabs/hydration';
 
 // todo: errors should be tracked in each slice and displayed as toasts
 
 const MAX_RECENTLY_CLOSED_TABS = 50;
 
 export const NON_CLOSABLE_TAB_TYPES = ['workspaceOverview', 'workspaceEnvironments'];
+
+const NON_REPLACEABLE_TAB_TYPES = [
+  'variables',
+  'collection-runner',
+  'environment-settings',
+  'global-environment-settings',
+  'preferences',
+  'workspaceOverview',
+  'workspaceEnvironments',
+  'openapi-sync',
+  'openapi-spec',
+  'changelog',
+  'mock-server'
+];
 
 const ensureTabUid = (tab) => {
   if (!tab.uid) {
@@ -21,7 +36,33 @@ const ensureTabUid = (tab) => {
 const initialState = {
   tabs: [],
   activeTabUid: null,
-  recentlyClosedTabs: [] // LIFO stack of closed tabs, grouped by collection
+  recentlyClosedTabs: [], // LIFO stack of closed tabs, grouped by collection
+  revision: 0,
+  focusRevision: 0,
+  tabRevisions: {},
+  hydrationSessions: {}
+};
+
+const ensureRevisionState = (state) => {
+  if (!Number.isInteger(state.revision)) state.revision = 0;
+  if (!Number.isInteger(state.focusRevision)) state.focusRevision = 0;
+  if (!state.tabRevisions) state.tabRevisions = {};
+  if (!state.hydrationSessions) state.hydrationSessions = {};
+};
+
+const getTabRevisionKey = (tab) => `${tab.collectionUid || ''}::${tab.uid || ''}`;
+
+const markTabRevision = (state, tab) => {
+  if (!tab?.uid) return;
+  ensureRevisionState(state);
+  state.revision += 1;
+  state.tabRevisions[getTabRevisionKey(tab)] = state.revision;
+};
+
+const markFocusRevision = (state) => {
+  ensureRevisionState(state);
+  state.revision += 1;
+  state.focusRevision = state.revision;
 };
 
 const normalizeMockTabType = (type) => (
@@ -73,6 +114,7 @@ export const tabsSlice = createSlice({
         type,
         requestPaneTab,
         preview,
+        replacePreview = true,
         exampleUid,
         itemUid,
         pathname,
@@ -85,33 +127,21 @@ export const tabsSlice = createSlice({
         openInEditMode
       } = action.payload;
 
-      const nonReplaceableTabTypes = [
-        'variables',
-        'collection-runner',
-        'environment-settings',
-        'global-environment-settings',
-        'preferences',
-        'workspaceOverview',
-        'workspaceEnvironments',
-        'openapi-sync',
-        'openapi-spec',
-        'changelog',
-        'mock-server'
-      ];
-
       const existingTab = find(state.tabs, (tab) => tab.uid === uid);
       if (existingTab) {
         state.activeTabUid = ensureTabUid(existingTab);
+        markFocusRevision(state);
         return;
       }
 
       const existingPathnameTab = findTabByPathname(state.tabs, { collectionUid, pathname, type, exampleName, exampleIndex });
       if (existingPathnameTab) {
         state.activeTabUid = ensureTabUid(existingPathnameTab);
+        markFocusRevision(state);
         return;
       }
 
-      if (nonReplaceableTabTypes.includes(type)) {
+      if (NON_REPLACEABLE_TAB_TYPES.includes(type)) {
         let existingTab = null;
 
         if (type === 'mock-server' && mockServerUid) {
@@ -125,6 +155,7 @@ export const tabsSlice = createSlice({
 
         if (existingTab) {
           state.activeTabUid = ensureTabUid(existingTab);
+          markFocusRevision(state);
           return;
         }
       }
@@ -138,7 +169,12 @@ export const tabsSlice = createSlice({
       }
 
       const lastTab = state.tabs[state.tabs.length - 1];
-      if (state.tabs.length > 0 && lastTab.preview && lastTab.collectionUid === collectionUid) {
+      if (!replacePreview && lastTab?.preview && lastTab.collectionUid === collectionUid) {
+        lastTab.preview = false;
+        markTabRevision(state, lastTab);
+      }
+      if (replacePreview && state.tabs.length > 0 && lastTab.preview && lastTab.collectionUid === collectionUid) {
+        markTabRevision(state, lastTab);
         state.tabs[state.tabs.length - 1] = {
           uid,
           collectionUid,
@@ -157,7 +193,7 @@ export const tabsSlice = createSlice({
           scriptPaneTab: null,
           preview: preview !== undefined
             ? preview
-            : !nonReplaceableTabTypes.includes(type),
+            : !NON_REPLACEABLE_TAB_TYPES.includes(type),
           ...(uid ? { folderUid: uid } : {}),
           ...(exampleUid ? { exampleUid } : {}),
           ...(itemUid ? { itemUid } : {}),
@@ -170,7 +206,9 @@ export const tabsSlice = createSlice({
           ...(openInEditMode ? { openInEditMode: true } : {})
         };
 
+        markTabRevision(state, state.tabs[state.tabs.length - 1]);
         state.activeTabUid = uid;
+        markFocusRevision(state);
         return;
       }
 
@@ -198,7 +236,7 @@ export const tabsSlice = createSlice({
         ...(uid ? { folderUid: uid } : {}),
         preview: preview !== undefined
           ? preview
-          : !nonReplaceableTabTypes.includes(type),
+          : !NON_REPLACEABLE_TAB_TYPES.includes(type),
         ...(exampleUid ? { exampleUid } : {}),
         ...(itemUid ? { itemUid } : {}),
         ...(exampleName ? { exampleName } : {}),
@@ -209,13 +247,16 @@ export const tabsSlice = createSlice({
         ...(responseName ? { responseName } : {}),
         ...(openInEditMode ? { openInEditMode: true } : {})
       });
+      markTabRevision(state, state.tabs[state.tabs.length - 1]);
       state.activeTabUid = uid;
+      markFocusRevision(state);
     },
     focusTab: (state, action) => {
       const { uid } = action.payload;
       const tabExists = state.tabs.some((t) => t.uid === uid);
       if (tabExists) {
         state.activeTabUid = uid;
+        markFocusRevision(state);
       }
     },
     switchTab: (state, action) => {
@@ -237,12 +278,14 @@ export const tabsSlice = createSlice({
       }
 
       state.activeTabUid = state.tabs[toBeActivatedTabIndex].uid;
+      markFocusRevision(state);
     },
     updateRequestPaneTabWidth: (state, action) => {
       const tab = find(state.tabs, (t) => t.uid === action.payload.uid);
 
       if (tab) {
         tab.requestPaneWidth = action.payload.requestPaneWidth;
+        markTabRevision(state, tab);
       }
     },
     updateRequestPaneTabHeight: (state, action) => {
@@ -250,6 +293,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.requestPaneHeight = action.payload.requestPaneHeight;
+        markTabRevision(state, tab);
       }
     },
     updateApiSpecTabLeftPaneWidth: (state, action) => {
@@ -257,6 +301,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.apiSpecLeftPaneWidth = action.payload.apiSpecLeftPaneWidth;
+        markTabRevision(state, tab);
       }
     },
     updateRequestPaneTab: (state, action) => {
@@ -264,6 +309,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.requestPaneTab = action.payload.requestPaneTab;
+        markTabRevision(state, tab);
       }
     },
     updateResponsePaneTab: (state, action) => {
@@ -271,6 +317,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.responsePaneTab = action.payload.responsePaneTab;
+        markTabRevision(state, tab);
       }
     },
     updateTabMeta: (state, action) => {
@@ -288,12 +335,14 @@ export const tabsSlice = createSlice({
       if (responseName !== undefined) {
         tab.responseName = responseName;
       }
+      markTabRevision(state, tab);
     },
     updateResponseFormat: (state, action) => {
       const tab = find(state.tabs, (t) => t.uid === action.payload.uid);
 
       if (tab) {
         tab.responseFormat = action.payload.responseFormat;
+        markTabRevision(state, tab);
       }
     },
     updateResponseViewTab: (state, action) => {
@@ -301,6 +350,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.responseViewTab = action.payload.responseViewTab;
+        markTabRevision(state, tab);
       }
     },
     updateResponseFilter: (state, action) => {
@@ -308,6 +358,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.responseFilter = action.payload.responseFilter;
+        markTabRevision(state, tab);
       }
     },
     updateResponseFilterExpanded: (state, action) => {
@@ -315,6 +366,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.responseFilterExpanded = action.payload.responseFilterExpanded;
+        markTabRevision(state, tab);
       }
     },
     updateDocsEditing: (state, action) => {
@@ -322,6 +374,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.docsEditing = action.payload.docsEditing;
+        markTabRevision(state, tab);
       }
     },
     updateGqlDocsOpen: (state, action) => {
@@ -329,6 +382,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.gqlDocsOpen = action.payload.gqlDocsOpen;
+        markTabRevision(state, tab);
       }
     },
     updateTableColumnWidths: (state, action) => {
@@ -339,6 +393,7 @@ export const tabsSlice = createSlice({
           tab.tableColumnWidths = {};
         }
         tab.tableColumnWidths[action.payload.tableId] = action.payload.widths;
+        markTabRevision(state, tab);
       }
     },
     updateScriptPaneTab: (state, action) => {
@@ -346,6 +401,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.scriptPaneTab = action.payload.scriptPaneTab;
+        markTabRevision(state, tab);
       }
     },
     setFocusErrorLine: (state, action) => {
@@ -371,6 +427,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.queryBuilderOpen = action.payload.queryBuilderOpen;
+        markTabRevision(state, tab);
       }
     },
     updateQueryBuilderWidth: (state, action) => {
@@ -378,6 +435,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.queryBuilderWidth = action.payload.queryBuilderWidth;
+        markTabRevision(state, tab);
       }
     },
     updateVariablesPaneOpen: (state, action) => {
@@ -385,6 +443,7 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.variablesPaneOpen = action.payload.variablesPaneOpen;
+        markTabRevision(state, tab);
       }
     },
     updateVariablesPaneHeight: (state, action) => {
@@ -392,18 +451,22 @@ export const tabsSlice = createSlice({
 
       if (tab) {
         tab.variablesPaneHeight = action.payload.variablesPaneHeight;
+        markTabRevision(state, tab);
       }
     },
     closeTabs: (state, action) => {
       const activeTab = find(state.tabs, (t) => t.uid === state.activeTabUid);
+      const activeTabUidBeforeClose = state.activeTabUid;
       const tabUids = action.payload.tabUids || [];
+      const recordRecentlyClosed = action.payload.recordRecentlyClosed !== false;
+      const force = action.payload.force === true;
 
       // Push closed tabs onto the recently closed stack (LIFO)
       // Exclude transient requests — they have no persisted file and can't be reopened
       const closedTabs = state.tabs.filter((t) =>
-        tabUids.includes(t.uid) && !NON_CLOSABLE_TAB_TYPES.includes(t.type) && !t.isTransient
+        tabUids.includes(t.uid) && (force || !NON_CLOSABLE_TAB_TYPES.includes(t.type)) && !t.isTransient
       );
-      if (closedTabs.length > 0) {
+      if (recordRecentlyClosed && closedTabs.length > 0) {
         state.recentlyClosedTabs.push(...closedTabs);
         // Trim to max size
         if (state.recentlyClosedTabs.length > MAX_RECENTLY_CLOSED_TABS) {
@@ -411,8 +474,12 @@ export const tabsSlice = createSlice({
         }
       }
 
+      state.tabs
+        .filter((t) => tabUids.includes(t.uid) && (force || !NON_CLOSABLE_TAB_TYPES.includes(t.type)))
+        .forEach((tab) => markTabRevision(state, tab));
+
       state.tabs = filter(state.tabs, (t) =>
-        !tabUids.includes(t.uid) || NON_CLOSABLE_TAB_TYPES.includes(t.type)
+        !tabUids.includes(t.uid) || (!force && NON_CLOSABLE_TAB_TYPES.includes(t.type))
       );
 
       if (activeTab && state.tabs.length) {
@@ -439,20 +506,8 @@ export const tabsSlice = createSlice({
       if (!state.tabs || !state.tabs.length) {
         state.activeTabUid = null;
       }
-    },
-    closeAllCollectionTabs: (state, action) => {
-      const { collectionUid } = action.payload;
-      const prevActiveTabUid = state.activeTabUid;
-      state.tabs = filter(state.tabs, (t) => t.collectionUid !== collectionUid);
-
-      const activeTabStillExists = state.tabs.some((t) => t.uid === prevActiveTabUid);
-      if (!activeTabStillExists) {
-        if (state.tabs.length === 0) {
-          state.activeTabUid = null;
-        } else {
-          const overviewTab = find(state.tabs, (t) => t.type === 'workspaceOverview');
-          state.activeTabUid = overviewTab ? overviewTab.uid : last(state.tabs).uid;
-        }
+      if (state.activeTabUid !== activeTabUidBeforeClose) {
+        markFocusRevision(state);
       }
     },
     makeTabPermanent: (state, action) => {
@@ -460,6 +515,7 @@ export const tabsSlice = createSlice({
       const tab = find(state.tabs, (t) => t.uid === uid);
       if (tab) {
         tab.preview = false;
+        markTabRevision(state, tab);
       } else {
         console.error('Tab not found!');
       }
@@ -478,6 +534,7 @@ export const tabsSlice = createSlice({
         tab.responsePaneCollapsed = false;
         tab.requestPaneWidthBeforeCollapse = tab.requestPaneWidth;
         tab.requestPaneHeightBeforeCollapse = tab.requestPaneHeight;
+        markTabRevision(state, tab);
       }
     },
     collapseResponsePane: (state, action) => {
@@ -485,6 +542,7 @@ export const tabsSlice = createSlice({
       if (tab) {
         tab.responsePaneCollapsed = true;
         tab.requestPaneCollapsed = false;
+        markTabRevision(state, tab);
       }
     },
     expandRequestPane: (state, action) => {
@@ -499,12 +557,14 @@ export const tabsSlice = createSlice({
         }
         tab.requestPaneWidthBeforeCollapse = null;
         tab.requestPaneHeightBeforeCollapse = null;
+        markTabRevision(state, tab);
       }
     },
     expandResponsePane: (state, action) => {
       const tab = find(state.tabs, (t) => t.uid === action.payload.uid);
       if (tab) {
         tab.responsePaneCollapsed = false;
+        markTabRevision(state, tab);
       }
     },
     reorderTabs: (state, action) => {
@@ -529,35 +589,65 @@ export const tabsSlice = createSlice({
         return;
       }
 
+      const sourceCollectionUid = tabs[sourceIdx].collectionUid;
+      const targetCollectionUid = tabs[targetIdx].collectionUid;
       const [moved] = tabs.splice(sourceIdx, 1);
       tabs.splice(targetIdx, 0, moved);
 
       state.tabs = tabs;
+      tabs
+        .filter((tab) => tab.collectionUid === sourceCollectionUid || tab.collectionUid === targetCollectionUid)
+        .forEach((tab) => markTabRevision(state, tab));
     },
     syncTabUid: (state, action) => {
       const { oldUid, newUid } = action.payload;
       const tab = find(state.tabs, (t) => t.uid === oldUid);
       if (tab) {
+        markTabRevision(state, tab);
         tab.uid = newUid;
+        markTabRevision(state, tab);
         if (tab.type === 'folder-settings') {
           tab.folderUid = newUid;
         }
         if (state.activeTabUid === oldUid) {
           state.activeTabUid = newUid;
+          markFocusRevision(state);
         }
       }
     },
     restoreTabs: (state, action) => {
-      const { collection, tabs: snapshotTabs, activeTab } = action.payload;
+      const { collection, tabs: snapshotTabs, activeTab, hydrationToken = null } = action.payload;
       const collectionUid = collection.uid;
+      ensureRevisionState(state);
 
-      const activeTabWasInCollection = state.tabs.some(
-        (t) => t.uid === state.activeTabUid && t.collectionUid === collectionUid
+      const hydrationSession = hydrationToken
+        ? state.hydrationSessions[collectionUid]
+        : null;
+      if (hydrationToken && hydrationSession?.token !== hydrationToken) {
+        return;
+      }
+
+      const wasMutatedAfterHydrationStarted = (tab) => Boolean(
+        hydrationSession
+        && (state.tabRevisions[getTabRevisionKey(tab)] || 0) > hydrationSession.revision
+      );
+      const focusWasMutatedAfterHydrationStarted = Boolean(
+        hydrationSession && state.focusRevision > hydrationSession.focusRevision
       );
 
-      state.tabs = state.tabs.filter((t) => t.collectionUid !== collectionUid);
+      const existingActiveTab = state.tabs.find((t) => t.uid === state.activeTabUid);
+      const activeTabWasInCollection = existingActiveTab?.collectionUid === collectionUid;
+      const activeTabWasPreserved = activeTabWasInCollection
+        && (existingActiveTab.isTransient || wasMutatedAfterHydrationStarted(existingActiveTab));
+      const preserveActiveFocus = focusWasMutatedAfterHydrationStarted || activeTabWasPreserved;
 
-      if (activeTabWasInCollection) {
+      state.tabs = state.tabs.filter((t) => (
+        t.collectionUid !== collectionUid
+        || t.isTransient
+        || wasMutatedAfterHydrationStarted(t)
+      ));
+
+      if (activeTabWasInCollection && !preserveActiveFocus) {
         state.activeTabUid = null;
       }
 
@@ -572,10 +662,28 @@ export const tabsSlice = createSlice({
         const tab = deserializeTab(snapshotTab, collection);
         ensureTabUid(tab);
 
+        if (wasMutatedAfterHydrationStarted(tab)) {
+          return;
+        }
+
+        const existingTab = find(state.tabs, (candidate) => (
+          candidate.collectionUid === collectionUid && candidate.uid === tab.uid
+        )) || findTabByPathname(state.tabs, tab) || (
+          tab.type !== 'mock-server' && NON_REPLACEABLE_TAB_TYPES.includes(tab.type)
+            ? tabTypeAlreadyExists(state.tabs, collectionUid, tab.type)
+            : null
+        );
+        if (existingTab) {
+          if (!preserveActiveFocus && checkIsActiveTab(tab, activeTab, collection)) {
+            state.activeTabUid = ensureTabUid(existingTab);
+          }
+          return;
+        }
+
         if (normalizeMockTabType(tab.type) === 'mock-server' && tab.mockServerUid) {
           const existingTab = findMockServerTab(state.tabs, tab.mockServerUid);
           if (existingTab) {
-            if (checkIsActiveTab(tab, activeTab, collection)) {
+            if (!preserveActiveFocus && checkIsActiveTab(tab, activeTab, collection)) {
               state.activeTabUid = ensureTabUid(existingTab);
             }
             return;
@@ -585,12 +693,16 @@ export const tabsSlice = createSlice({
 
         state.tabs.push(tab);
 
-        if (checkIsActiveTab(tab, activeTab, collection)) {
+        if (!preserveActiveFocus && checkIsActiveTab(tab, activeTab, collection)) {
           state.activeTabUid = tab.uid;
         }
       });
 
-      if (!state.activeTabUid) {
+      if (hydrationToken && state.hydrationSessions[collectionUid]?.token === hydrationToken) {
+        delete state.hydrationSessions[collectionUid];
+      }
+
+      if (!state.activeTabUid && !preserveActiveFocus) {
         state.activeTabUid = state.tabs.find((t) => t.collectionUid === collectionUid)?.uid || null;
       }
     },
@@ -599,6 +711,7 @@ export const tabsSlice = createSlice({
       const tab = find(state.tabs, (t) => t.uid === uid);
       if (tab) {
         tab.tabState = { ...tab.tabState, ...tabState };
+        markTabRevision(state, tab);
       }
     },
     setTabAppPreview: (state, action) => {
@@ -606,6 +719,7 @@ export const tabsSlice = createSlice({
       const tab = find(state.tabs, (t) => t.uid === uid);
       if (tab) {
         tab.appPreview = appPreview;
+        markTabRevision(state, tab);
       }
     },
     reopenLastClosedTab: (state, action) => {
@@ -624,8 +738,33 @@ export const tabsSlice = createSlice({
       if (alreadyOpen) return;
 
       state.tabs.push(tab);
+      markTabRevision(state, tab);
       state.activeTabUid = tab.uid;
+      markFocusRevision(state);
     }
+  },
+  extraReducers: (builder) => {
+    builder
+      .addCase(startTabHydration, (state, action) => {
+        const { collectionUid, token } = action.payload || {};
+        if (!collectionUid || !token) return;
+
+        ensureRevisionState(state);
+        state.hydrationSessions[collectionUid] = {
+          token,
+          revision: state.revision,
+          focusRevision: state.focusRevision
+        };
+      })
+      .addCase(cancelTabHydration, (state, action) => {
+        const { collectionUid, token } = action.payload || {};
+        if (!collectionUid || !token) return;
+
+        ensureRevisionState(state);
+        if (state.hydrationSessions[collectionUid]?.token === token) {
+          delete state.hydrationSessions[collectionUid];
+        }
+      });
   }
 });
 
@@ -650,7 +789,6 @@ export const {
   setFocusErrorLine,
   clearFocusErrorLine,
   closeTabs,
-  closeAllCollectionTabs,
   makeTabPermanent,
   clearOpenInEditMode,
   collapseRequestPane,
@@ -668,5 +806,7 @@ export const {
   updateVariablesPaneOpen,
   updateVariablesPaneHeight
 } = tabsSlice.actions;
+
+export { cancelTabHydration, startTabHydration };
 
 export default tabsSlice.reducer;

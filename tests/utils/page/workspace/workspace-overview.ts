@@ -7,6 +7,10 @@ export const buildWorkspaceOverviewLocators = (page: Page) => {
   return {
     collectionCard,
     collectionCardMenu: (collectionName: string) => collectionCard(collectionName).locator('.collection-menu'),
-    collectionCardMenuItems: (collectionName: string) => collectionCard(collectionName).locator('.dropdown-item')
+    collectionCardMenuItems: (collectionName: string) => collectionCard(collectionName).locator('.dropdown-item'),
+    emptyCollectionsTitle: () => page.getByText('No collections yet', { exact: true }),
+    newTransientRequestButton: () => page.getByRole('button', {
+      name: 'New Transient Request'
+    })
   };
 };

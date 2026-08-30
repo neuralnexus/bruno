@@ -6,10 +6,262 @@ const {
   reorderWorkspaceCollections,
   setCollectionGitRemote,
   clearCollectionGitRemote,
-  getWorkspaceCollections
+  getWorkspaceCollections,
+  readWorkspaceConfig,
+  updateWorkspaceDocs,
+  withWorkspaceConfigTransaction,
+  writeWorkspaceFileAtomic
 } = require('../../src/utils/workspace-config');
 
 const collection = (name, pathSegment, extra = {}) => ({ name, path: pathSegment, ...extra });
+
+describe('writeWorkspaceFileAtomic', () => {
+  let workspacePath;
+  let workspaceFilePath;
+
+  const temporaryFiles = () => fs.readdirSync(workspacePath).filter((name) => /^\.workspace\.yml\..+\.tmp$/.test(name));
+  const errorWithCode = (code, message = code) => Object.assign(new Error(message), { code });
+
+  beforeEach(() => {
+    workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'bruno-ws-atomic-'));
+    workspaceFilePath = path.join(workspacePath, 'workspace.yml');
+    fs.writeFileSync(workspaceFilePath, 'old content');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(workspacePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 });
+  });
+
+  test('creates the temporary file exclusively beside workspace.yml and removes it after replacement', async () => {
+    fs.chmodSync(workspaceFilePath, 0o640);
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const tempOpens = [];
+    jest.spyOn(fs.promises, 'open').mockImplementation(async (pathname, flags, mode) => {
+      if (path.basename(pathname).startsWith('.workspace.yml.')) {
+        tempOpens.push({ pathname, flags, mode });
+      }
+      return realOpen(pathname, flags, mode);
+    });
+
+    await expect(writeWorkspaceFileAtomic(workspacePath, 'new content')).resolves.toBeUndefined();
+
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('new content');
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(workspaceFilePath).mode & 0o777).toBe(0o640);
+    }
+    expect(tempOpens).toHaveLength(1);
+    expect(path.dirname(tempOpens[0].pathname)).toBe(workspacePath);
+    expect(tempOpens[0]).toEqual(expect.objectContaining({ flags: 'wx', mode: 0o600 }));
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('leaves workspace.yml unchanged and removes the temp file when writing fails', async () => {
+    const realOpen = fs.promises.open.bind(fs.promises);
+    jest.spyOn(fs.promises, 'open').mockImplementation(async (pathname, flags, mode) => {
+      const handle = await realOpen(pathname, flags, mode);
+      if (!path.basename(pathname).startsWith('.workspace.yml.')) return handle;
+      return {
+        truncate: handle.truncate.bind(handle),
+        writeFile: async () => {
+          throw errorWithCode('EIO', 'injected write failure');
+        },
+        chown: handle.chown.bind(handle),
+        chmod: handle.chmod.bind(handle),
+        stat: handle.stat.bind(handle),
+        sync: handle.sync.bind(handle),
+        close: handle.close.bind(handle)
+      };
+    });
+
+    await expect(writeWorkspaceFileAtomic(workspacePath, 'new content')).rejects.toThrow('injected write failure');
+
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('old content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('does not replace workspace.yml when flushing the temp file fails', async () => {
+    const realOpen = fs.promises.open.bind(fs.promises);
+    jest.spyOn(fs.promises, 'open').mockImplementation(async (pathname, flags, mode) => {
+      const handle = await realOpen(pathname, flags, mode);
+      if (!path.basename(pathname).startsWith('.workspace.yml.')) return handle;
+      return {
+        truncate: handle.truncate.bind(handle),
+        writeFile: handle.writeFile.bind(handle),
+        chown: handle.chown.bind(handle),
+        chmod: handle.chmod.bind(handle),
+        stat: handle.stat.bind(handle),
+        sync: async () => {
+          throw errorWithCode('EIO', 'injected file fsync failure');
+        },
+        close: handle.close.bind(handle)
+      };
+    });
+
+    await expect(writeWorkspaceFileAtomic(workspacePath, 'new content')).rejects.toThrow('injected file fsync failure');
+
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('old content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('retries a transient EACCES rename and then atomically replaces workspace.yml', async () => {
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let replacementAttempts = 0;
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (source, destination) => {
+      if (destination === workspaceFilePath && replacementAttempts++ === 0) {
+        throw errorWithCode('EACCES', 'injected Windows rename contention');
+      }
+      return realRename(source, destination);
+    });
+
+    await writeWorkspaceFileAtomic(workspacePath, 'new content');
+
+    expect(replacementAttempts).toBe(2);
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('new content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('keeps the old file and removes the temp file when rename fails', async () => {
+    jest.spyOn(fs.promises, 'rename').mockRejectedValue(errorWithCode('EIO', 'injected rename failure'));
+
+    await expect(writeWorkspaceFileAtomic(workspacePath, 'new content')).rejects.toThrow('injected rename failure');
+
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('old content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('bounds persistent EACCES rename retries', async () => {
+    const rename = jest.spyOn(fs.promises, 'rename').mockRejectedValue(errorWithCode('EACCES', 'persistent contention'));
+
+    await expect(writeWorkspaceFileAtomic(workspacePath, 'new content')).rejects.toThrow('persistent contention');
+
+    expect(rename).toHaveBeenCalledTimes(5);
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('old content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('clones an existing Windows workspace file before replacement to retain its ACL', async () => {
+    const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...platformDescriptor, value: 'win32' });
+    const copyFile = jest.spyOn(fs.promises, 'copyFile');
+    try {
+      await writeWorkspaceFileAtomic(workspacePath, 'new content');
+    } finally {
+      Object.defineProperty(process, 'platform', platformDescriptor);
+    }
+
+    expect(copyFile).toHaveBeenCalledWith(
+      workspaceFilePath,
+      expect.stringMatching(/\.workspace\.yml\..+\.tmp$/),
+      fs.constants.COPYFILE_EXCL
+    );
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('new content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('does not fall back to a fresh inherited Windows ACL when metadata cloning fails', async () => {
+    const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...platformDescriptor, value: 'win32' });
+    jest.spyOn(fs.promises, 'copyFile').mockRejectedValue(errorWithCode('EACCES', 'ACL clone denied'));
+    try {
+      await expect(writeWorkspaceFileAtomic(workspacePath, 'new content')).rejects.toThrow('ACL clone denied');
+    } finally {
+      Object.defineProperty(process, 'platform', platformDescriptor);
+    }
+
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('old content');
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  test('reports a parent fsync failure after the atomic replacement', async () => {
+    const observer = jest.fn();
+    const realOpen = fs.promises.open.bind(fs.promises);
+    jest.spyOn(fs.promises, 'open').mockImplementation(async (pathname, flags, mode) => {
+      const handle = await realOpen(pathname, flags, mode);
+      if (pathname !== workspacePath) return handle;
+      return {
+        sync: async () => {
+          throw errorWithCode('EIO', 'injected directory fsync failure');
+        },
+        close: handle.close.bind(handle)
+      };
+    });
+
+    await expect(writeWorkspaceFileAtomic(workspacePath, 'new content', {
+      observeWorkspaceFile: observer
+    })).rejects.toMatchObject({
+      message: 'injected directory fsync failure',
+      workspaceConfigDurabilityPending: true
+    });
+
+    expect(fs.readFileSync(workspaceFilePath, 'utf8')).toBe('new content');
+    expect(temporaryFiles()).toEqual([]);
+    expect(observer).not.toHaveBeenCalled();
+  });
+});
+
+describe('withWorkspaceConfigTransaction', () => {
+  let workspacePath;
+
+  const writeWorkspace = (docs = '') => {
+    fs.writeFileSync(path.join(workspacePath, 'workspace.yml'), yaml.dump({
+      opencollection: '1.0.0',
+      info: { name: 'Test', type: 'workspace' },
+      collections: [],
+      specs: [],
+      docs
+    }));
+  };
+
+  beforeEach(() => {
+    workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'bruno-ws-transaction-'));
+    writeWorkspace();
+  });
+
+  afterEach(() => {
+    fs.rmSync(workspacePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 });
+  });
+
+  test('holds the workspace lock until the transaction callback finishes', async () => {
+    let releaseTransaction;
+    let transactionStarted;
+    const started = new Promise((resolve) => {
+      transactionStarted = resolve;
+    });
+    const held = new Promise((resolve) => {
+      releaseTransaction = resolve;
+    });
+
+    const transaction = withWorkspaceConfigTransaction(workspacePath, async ({ initialSnapshot, writeConfig }) => {
+      transactionStarted();
+      await held;
+      await writeConfig({ ...initialSnapshot.config, docs: 'transaction' });
+    });
+    await started;
+
+    let updateSettled = false;
+    const concurrentUpdate = updateWorkspaceDocs(workspacePath, 'concurrent').then(() => {
+      updateSettled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(updateSettled).toBe(false);
+
+    releaseTransaction();
+    await Promise.all([transaction, concurrentUpdate]);
+    expect(readWorkspaceConfig(workspacePath).docs).toBe('concurrent');
+  });
+
+  test('refuses to overwrite a config whose exact revision changed outside the lock', async () => {
+    await expect(withWorkspaceConfigTransaction(workspacePath, async ({ initialSnapshot, writeConfig }) => {
+      writeWorkspace('external');
+      await writeConfig({ ...initialSnapshot.config, docs: 'transaction' });
+    })).rejects.toMatchObject({
+      code: 'WORKSPACE_CONFIG_REVISION_CHANGED'
+    });
+
+    expect(readWorkspaceConfig(workspacePath).docs).toBe('external');
+  });
+});
 
 describe('reorderWorkspaceCollections', () => {
   let workspacePath;

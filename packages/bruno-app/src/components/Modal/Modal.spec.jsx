@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom';
-import React from 'react';
+import React, { useState } from 'react';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ThemeProvider } from 'styled-components';
@@ -106,6 +106,105 @@ describe('Modal', () => {
     // userEvent's keyboard map — dispatch it explicitly via fireEvent.
     fireEvent.keyDown(document, { key: 'Escape', keyCode: 27 });
     await waitFor(() => expect(handleCancel).toHaveBeenCalledTimes(1));
+  });
+
+  it('calls handleCancel when the backdrop is clicked', async () => {
+    const handleCancel = jest.fn();
+    renderWithTheme(
+      <Modal {...baseProps} handleCancel={handleCancel} handleConfirm={() => {}}>
+        <p>Body</p>
+      </Modal>
+    );
+
+    await user.click(screen.getByTestId('modal-backdrop'));
+    await waitFor(() => expect(handleCancel).toHaveBeenCalledTimes(1));
+  });
+
+  it.each([
+    ['footer button', async (currentUser) => currentUser.click(screen.getByRole('button', { name: 'Cancel' }))],
+    ['header icon', async (currentUser) => currentUser.click(screen.getByTestId('modal-close-button'))],
+    ['Escape', async () => fireEvent.keyDown(document, { key: 'Escape', keyCode: 27 })],
+    ['backdrop', async (currentUser) => currentUser.click(screen.getByTestId('modal-backdrop'))]
+  ])('vetoes the %s close path before starting the fade-out', async (_name, requestClose) => {
+    const handleCancel = jest.fn();
+    renderWithTheme(
+      <Modal {...baseProps} canClose={() => false} handleCancel={handleCancel} handleConfirm={() => {}}>
+        <p>Body</p>
+      </Modal>
+    );
+
+    await requestClose(user);
+
+    expect(handleCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog').parentElement).not.toHaveClass('modal--animate-out');
+  });
+
+  it('treats a close-veto error as a veto', async () => {
+    const handleCancel = jest.fn();
+    renderWithTheme(
+      <Modal
+        {...baseProps}
+        canClose={() => { throw new Error('not ready'); }}
+        handleCancel={handleCancel}
+        handleConfirm={() => {}}
+      >
+        <p>Body</p>
+      </Modal>
+    );
+
+    await user.click(screen.getByTestId('modal-close-button'));
+
+    expect(handleCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog').parentElement).not.toHaveClass('modal--animate-out');
+  });
+
+  it('restores the modal when the close handler vetoes after fade-out starts', async () => {
+    const handleCancel = jest.fn(() => false);
+    renderWithTheme(
+      <Modal {...baseProps} handleCancel={handleCancel} handleConfirm={() => {}}>
+        <p>Body</p>
+      </Modal>
+    );
+
+    await user.click(screen.getByTestId('modal-close-button'));
+    await waitFor(() => expect(handleCancel).toHaveBeenCalledTimes(1));
+
+    expect(screen.getByRole('dialog').parentElement).not.toHaveClass('modal--animate-out');
+    await user.click(screen.getByTestId('modal-close-button'));
+    await waitFor(() => expect(handleCancel).toHaveBeenCalledTimes(2));
+  });
+
+  it.each([
+    ['synchronous', false],
+    ['asynchronous', true]
+  ])('allows close after an %s cancel handler navigates back within the modal', async (_name, asynchronous) => {
+    const BackThenClose = () => {
+      const [step, setStep] = useState('drafts');
+      if (step === 'closed') return null;
+
+      const handleCancel = () => {
+        const nextStep = step === 'drafts' ? 'confirm' : 'closed';
+        if (asynchronous) {
+          return Promise.resolve().then(() => setStep(nextStep));
+        }
+        setStep(nextStep);
+      };
+
+      return (
+        <Modal {...baseProps} handleCancel={handleCancel} handleConfirm={() => {}}>
+          <p>{step === 'drafts' ? 'Unsaved changes' : 'Migrate collection'}</p>
+        </Modal>
+      );
+    };
+
+    renderWithTheme(<BackThenClose />);
+
+    await user.click(screen.getByTestId('modal-close-button'));
+    await screen.findByText('Migrate collection');
+    await waitFor(() => expect(screen.getByRole('dialog').parentElement).not.toHaveClass('modal--animate-out'));
+
+    await user.click(screen.getByTestId('modal-close-button'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
   it('disables the confirm button when confirmDisabled is set', () => {

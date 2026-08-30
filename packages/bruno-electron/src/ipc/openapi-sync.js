@@ -16,10 +16,74 @@ const { writeFile, sanitizeName, getCollectionFormat, posixifyPath } = require('
 
 const RESERVED_FOLDER_NAMES = ['node_modules', '.git', 'environments', 'mocks'];
 const { getEnvVars } = require('../utils/collection');
-const { getProcessEnvVars } = require('../store/process-env');
+const { resolveRequestProcessEnv } = require('./network/workspace-context');
+const { getCollectionWorkspace, resolveCollectionWorkspaceCapability } = require('../store/process-env');
+const {
+  acquireCollectionOperation,
+  assertCollectionSession,
+  getVerifiedCollectionPath,
+  reassertCollectionOperation,
+  releaseCollectionOperation
+} = require('../services/collection-session-registry');
 const { getCertsAndProxyConfig } = require('./network/cert-utils');
 const { makeAxiosInstance } = require('./network/axios-instance');
 const jsyaml = require('js-yaml');
+const {
+  createAtomicFileTransaction,
+  isStrictlyInside,
+  readContainedFileSyncBounded
+} = require('../services/atomic-file-transaction');
+
+const MAX_OPENAPI_SPEC_BYTES = 25 * 1024 * 1024;
+const MAX_OPENAPI_SPEC_DEPTH = 100;
+const MAX_OPENAPI_SPEC_NODES = 250000;
+const MAX_OPENAPI_METADATA_BYTES = 1024 * 1024;
+const MAX_OPENAPI_COLLECTION_FILE_BYTES = 50 * 1024 * 1024;
+
+const specLimitError = (message, code = 'SPEC_TOO_LARGE') => {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+};
+
+const assertSpecContentSize = (content) => {
+  if (typeof content !== 'string') throw new Error('OpenAPI spec content must be a string');
+  if (Buffer.byteLength(content, 'utf8') > MAX_OPENAPI_SPEC_BYTES) {
+    throw specLimitError(`OpenAPI spec exceeds the ${MAX_OPENAPI_SPEC_BYTES / (1024 * 1024)} MB limit`);
+  }
+};
+
+const assertSpecComplexity = (spec) => {
+  let nodes = 0;
+  const ancestors = new Set();
+
+  const visit = (value, depth) => {
+    nodes += 1;
+    if (nodes > MAX_OPENAPI_SPEC_NODES) {
+      throw specLimitError(`OpenAPI spec exceeds the ${MAX_OPENAPI_SPEC_NODES}-node complexity limit`, 'SPEC_TOO_COMPLEX');
+    }
+    if (depth > MAX_OPENAPI_SPEC_DEPTH) {
+      throw specLimitError(`OpenAPI spec exceeds the maximum depth of ${MAX_OPENAPI_SPEC_DEPTH}`, 'SPEC_TOO_COMPLEX');
+    }
+    if (!value || typeof value !== 'object') return;
+    if (ancestors.has(value)) {
+      throw specLimitError('OpenAPI spec contains cyclic references', 'SPEC_TOO_COMPLEX');
+    }
+
+    ancestors.add(value);
+    for (const key of Object.keys(value)) {
+      nodes += 1;
+      if (nodes > MAX_OPENAPI_SPEC_NODES) {
+        throw specLimitError(`OpenAPI spec exceeds the ${MAX_OPENAPI_SPEC_NODES}-node complexity limit`, 'SPEC_TOO_COMPLEX');
+      }
+      visit(value[key], depth + 1);
+    }
+    ancestors.delete(value);
+  };
+
+  visit(spec, 0);
+  return spec;
+};
 
 /**
  * Detect if a string content is YAML (not JSON).
@@ -27,17 +91,20 @@ const jsyaml = require('js-yaml');
  */
 const isYamlContent = (content) => {
   if (!content || typeof content !== 'string') return false;
+  assertSpecContentSize(content);
   try {
     JSON.parse(content);
     return false; // Valid JSON — not YAML
   } catch {
     // Not JSON — verify it's actually parseable as YAML and produces an object
+    let result;
     try {
-      const result = jsyaml.load(content);
-      return result && typeof result === 'object';
+      result = jsyaml.load(content);
     } catch {
       return false;
     }
+    assertSpecComplexity(result);
+    return result && typeof result === 'object';
   }
 };
 
@@ -59,6 +126,7 @@ const prettyPrintSpec = (content) => {
  */
 const generateSpecHash = (spec) => {
   if (!spec) return null;
+  assertSpecComplexity(spec);
   return crypto.createHash('md5').update(JSON.stringify(spec)).digest('hex');
 };
 
@@ -69,7 +137,7 @@ const generateSpecHash = (spec) => {
 const isPathInsideCollection = (targetPath, collectionPath) => {
   const resolvedTarget = path.resolve(targetPath);
   const resolvedCollection = path.resolve(collectionPath);
-  return resolvedTarget.startsWith(resolvedCollection + path.sep) || resolvedTarget === resolvedCollection;
+  return resolvedTarget === resolvedCollection || isStrictlyInside(resolvedCollection, resolvedTarget);
 };
 
 /**
@@ -91,10 +159,121 @@ const resolveSourceUrl = (collectionPath, sourceUrl) => {
   return path.resolve(collectionPath, sourceUrl);
 };
 
+const authorizeOpenAPIScope = ({ collectionUid, collectionPath, workspaceContext }) => {
+  if (workspaceContext === undefined || workspaceContext === null) {
+    throw new Error('Workspace context is required for OpenAPI sync');
+  }
+
+  assertCollectionSession(collectionPath, collectionUid, ['mounted']);
+  const verifiedCollectionPath = getVerifiedCollectionPath(collectionUid);
+  const { workspaceCapability, processEnvVars } = resolveRequestProcessEnv(collectionUid, workspaceContext);
+  if (getCollectionWorkspace(collectionUid) !== workspaceCapability) {
+    throw new Error('OpenAPI sync workspace scope is no longer current');
+  }
+
+  return {
+    collectionPath: verifiedCollectionPath,
+    collectionUid,
+    processEnvVars,
+    workspaceCapability
+  };
+};
+
+const assertOpenAPIScopeCurrent = (scope) => {
+  try {
+    if (scope.operationToken) {
+      reassertCollectionOperation(scope.operationToken);
+    } else {
+      assertCollectionSession(scope.collectionPath, scope.collectionUid, ['mounted']);
+    }
+    resolveCollectionWorkspaceCapability(scope.collectionUid, scope.workspaceCapability);
+    if (getCollectionWorkspace(scope.collectionUid) !== scope.workspaceCapability) {
+      throw new Error('OpenAPI sync workspace scope is no longer current');
+    }
+  } catch (error) {
+    error.openapiSyncScopeInvalid = true;
+    throw error;
+  }
+};
+
+const isOpenAPICriticalError = (error) => Boolean(error?.openapiSyncScopeInvalid)
+  || ['SPEC_TOO_LARGE', 'SPEC_TOO_COMPLEX', 'UNSAFE_FILE_PATH', 'UNAUTHORIZED_LOCAL_SPEC'].includes(error?.code);
+
+const withAuthorizedOpenAPIRead = async (args, callback) => {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('OpenAPI sync arguments are required');
+  }
+  const scope = authorizeOpenAPIScope(args);
+  scope.assertCurrent = () => assertOpenAPIScopeCurrent(scope);
+  const result = await callback(scope);
+  scope.assertCurrent();
+  return result;
+};
+
+const withAuthorizedOpenAPIMutation = async (args, callback) => {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('OpenAPI sync arguments are required');
+  }
+  const authorization = authorizeOpenAPIScope(args);
+  const operationToken = acquireCollectionOperation(
+    authorization.collectionPath,
+    authorization.collectionUid,
+    ['mounted']
+  );
+  const scope = {
+    ...authorization,
+    operationToken
+  };
+  scope.assertCurrent = () => assertOpenAPIScopeCurrent(scope);
+  scope.transaction = createOpenAPIFileTransaction(scope.collectionPath, scope.assertCurrent);
+
+  try {
+    scope.assertCurrent();
+    const result = await callback(scope);
+    scope.assertCurrent();
+    scope.transaction.commit();
+    return result;
+  } catch (error) {
+    scope.transaction.abort();
+    throw error;
+  } finally {
+    await releaseCollectionOperation(operationToken);
+  }
+};
+
+const writeFileForOpenAPIScope = async (scope, pathname, content) => {
+  if (scope?.transaction) {
+    scope.transaction.stageWrite(pathname, content);
+  } else {
+    await writeFile(pathname, content);
+  }
+};
+
+const unlinkForOpenAPIScope = (scope, pathname) => {
+  if (scope?.transaction) {
+    scope.transaction.stageDelete(pathname);
+  } else {
+    fs.unlinkSync(pathname);
+  }
+};
+
 /**
  * Get the directory where OpenAPI spec files are stored in AppData.
  */
 const getSpecsDir = () => path.join(app.getPath('userData'), 'specs');
+
+const createOpenAPIFileTransaction = (collectionPath, assertCurrent = () => {}) => createAtomicFileTransaction({
+  assertCurrent,
+  roots: [
+    { path: collectionPath, stagingParent: collectionPath },
+    {
+      path: getSpecsDir(),
+      stagingParent: app.getPath('userData'),
+      allowCreate: true,
+      directoryMode: 0o700
+    }
+  ]
+});
 
 /**
  * Load the spec metadata file from AppData.
@@ -104,9 +283,14 @@ const loadSpecMetadata = () => {
   const metadataPath = path.join(getSpecsDir(), 'metadata.json');
   try {
     if (fs.existsSync(metadataPath)) {
-      return JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+      return JSON.parse(readContainedFileSyncBounded(
+        getSpecsDir(),
+        metadataPath,
+        MAX_OPENAPI_METADATA_BYTES
+      ));
     }
-  } catch {
+  } catch (error) {
+    if (error.code === 'UNSAFE_FILE_PATH' || error.code === 'SPEC_TOO_LARGE') throw error;
     // ignore parse errors, return empty
   }
   return {};
@@ -115,12 +299,20 @@ const loadSpecMetadata = () => {
 /**
  * Save the spec metadata file to AppData.
  */
-const saveSpecMetadata = (metadata) => {
+const saveSpecMetadata = (metadata, scope = null) => {
   const specsDir = getSpecsDir();
-  fsExtra.ensureDirSync(specsDir);
   const metadataPath = path.join(specsDir, 'metadata.json');
+  const serialized = JSON.stringify(metadata, null, 2);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_OPENAPI_METADATA_BYTES) {
+    throw new Error('OpenAPI spec metadata exceeds the 1 MB limit');
+  }
+  if (scope?.transaction) {
+    scope.transaction.stageWrite(metadataPath, serialized);
+    return;
+  }
+  fsExtra.ensureDirSync(specsDir);
   const tmpPath = metadataPath + '.tmp';
-  fs.writeFileSync(tmpPath, JSON.stringify(metadata, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
   fs.renameSync(tmpPath, metadataPath);
 };
 
@@ -142,11 +334,92 @@ const getSpecEntryForUrl = (collectionPath) => {
  * Parse a spec string (JSON or YAML) into an object.
  */
 const parseSpec = (content) => {
+  assertSpecContentSize(content);
+  let spec;
   try {
-    return JSON.parse(content);
+    spec = JSON.parse(content);
   } catch {
-    return jsyaml.load(content);
+    spec = jsyaml.load(content);
   }
+  return assertSpecComplexity(spec);
+};
+
+const getStoredSpecPath = (entry) => {
+  const filename = entry?.filename;
+  if (typeof filename !== 'string'
+    || filename.length === 0
+    || path.basename(filename) !== filename
+    || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+    const error = new Error('Stored OpenAPI spec metadata contains an unsafe filename');
+    error.code = 'UNSAFE_FILE_PATH';
+    throw error;
+  }
+  return path.join(getSpecsDir(), filename);
+};
+
+const readStoredSpecContent = (entry) => readContainedFileSyncBounded(
+  getSpecsDir(),
+  getStoredSpecPath(entry),
+  MAX_OPENAPI_SPEC_BYTES
+);
+
+const resolveAuthorizedLocalSpecPath = (collectionPath, sourceUrl) => {
+  const resolvedPath = path.resolve(collectionPath, sourceUrl);
+  if (!isStrictlyInside(collectionPath, resolvedPath)) {
+    const error = new Error('Local OpenAPI specs must be stored inside the authorized collection');
+    error.code = 'UNAUTHORIZED_LOCAL_SPEC';
+    throw error;
+  }
+  return resolvedPath;
+};
+
+const readLocalSpecContent = (collectionPath, sourceUrl) => {
+  const resolvedPath = resolveAuthorizedLocalSpecPath(collectionPath, sourceUrl);
+  if (!fs.existsSync(resolvedPath)) {
+    return { error: `Spec file not found at: ${sourceUrl}`, errorCode: 'SOURCE_FILE_NOT_FOUND' };
+  }
+  return {
+    content: readContainedFileSyncBounded(
+      collectionPath,
+      resolvedPath,
+      MAX_OPENAPI_SPEC_BYTES
+    )
+  };
+};
+
+const readRemoteSpecContent = async (response) => {
+  const rawLength = typeof response.headers?.get === 'function'
+    ? response.headers.get('content-length')
+    : response.headers?.['content-length'];
+  if (rawLength !== undefined && rawLength !== null && rawLength !== '') {
+    const declaredLength = Number(rawLength);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_OPENAPI_SPEC_BYTES) {
+      response.data?.destroy?.();
+      throw specLimitError(`OpenAPI spec exceeds the ${MAX_OPENAPI_SPEC_BYTES / (1024 * 1024)} MB limit`);
+    }
+  }
+
+  if (typeof response.data === 'string' || Buffer.isBuffer(response.data)) {
+    const content = Buffer.isBuffer(response.data) ? response.data.toString('utf8') : response.data;
+    assertSpecContentSize(content);
+    return content;
+  }
+  if (!response.data || typeof response.data[Symbol.asyncIterator] !== 'function') {
+    throw new Error('OpenAPI source returned an unsupported response body');
+  }
+
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of response.data) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buffer.length;
+    if (totalBytes > MAX_OPENAPI_SPEC_BYTES) {
+      response.data.destroy?.();
+      throw specLimitError(`OpenAPI spec exceeds the ${MAX_OPENAPI_SPEC_BYTES / (1024 * 1024)} MB limit`);
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
 };
 
 /**
@@ -167,7 +440,7 @@ const isValidOpenApiSpec = (spec) => {
  * Handles proxy/cert resolution for remote URLs.
  * Returns { content, spec } on success, or { error, errorCode? } on failure.
  */
-const fetchSpecFromSource = async ({ collectionUid, collectionPath, sourceUrl, environmentContext = {} }) => {
+const fetchSpecFromSource = async ({ collectionUid, collectionPath, sourceUrl, environmentContext = {}, processEnvVars }) => {
   const { activeEnvironmentUid, environments = [], runtimeVariables = {}, globalEnvironmentVariables = {} } = environmentContext;
 
   if (!isValidHttpUrl(sourceUrl) && !isLocalFilePath(sourceUrl)) {
@@ -177,11 +450,9 @@ const fetchSpecFromSource = async ({ collectionUid, collectionPath, sourceUrl, e
   let content;
 
   if (isLocalFilePath(sourceUrl)) {
-    const resolvedPath = collectionPath ? path.resolve(collectionPath, sourceUrl) : sourceUrl;
-    if (!fs.existsSync(resolvedPath)) {
-      return { error: `Spec file not found at: ${sourceUrl}`, errorCode: 'SOURCE_FILE_NOT_FOUND' };
-    }
-    content = fs.readFileSync(resolvedPath, 'utf8');
+    const localResult = readLocalSpecContent(collectionPath, sourceUrl);
+    if (localResult.error) return localResult;
+    content = localResult.content;
   } else {
     const cacheBustUrl = sourceUrl.includes('?')
       ? `${sourceUrl}&_=${Date.now()}`
@@ -189,7 +460,6 @@ const fetchSpecFromSource = async ({ collectionUid, collectionPath, sourceUrl, e
 
     const environment = _.find(environments, (e) => e.uid === activeEnvironmentUid);
     const envVars = getEnvVars(environment);
-    const processEnvVars = getProcessEnvVars(collectionUid);
     const { proxyMode, proxyConfig, httpsAgentRequestFields, interpolationOptions } = await getCertsAndProxyConfig({
       collectionUid,
       collection: { promptVariables: {} },
@@ -209,10 +479,16 @@ const fetchSpecFromSource = async ({ collectionUid, collectionPath, sourceUrl, e
           'Pragma': 'no-cache'
         },
         timeout: 30000,
+        responseType: 'stream',
+        maxContentLength: MAX_OPENAPI_SPEC_BYTES,
+        maxBodyLength: MAX_OPENAPI_SPEC_BYTES,
         transformResponse: [(data) => data]
       });
-      content = response.data;
+      content = await readRemoteSpecContent(response);
     } catch (fetchErr) {
+      if (fetchErr.code === 'SPEC_TOO_LARGE') {
+        return { error: fetchErr.message, errorCode: fetchErr.code };
+      }
       if (fetchErr.response) {
         return { error: `Failed to fetch spec: ${fetchErr.response.status} ${fetchErr.response.statusText}` };
       }
@@ -255,7 +531,11 @@ const loadBrunoConfig = (collectionPath) => {
     if (!fs.existsSync(configFilePath)) {
       throw new Error('opencollection.yml not found');
     }
-    const content = fs.readFileSync(configFilePath, 'utf8');
+    const content = readContainedFileSyncBounded(
+      collectionPath,
+      configFilePath,
+      MAX_OPENAPI_COLLECTION_FILE_BYTES
+    );
     const parsed = parseCollection(content, { format });
     brunoConfig = parsed.brunoConfig;
     collectionRoot = parsed.collectionRoot;
@@ -264,7 +544,11 @@ const loadBrunoConfig = (collectionPath) => {
     if (!fs.existsSync(brunoJsonPath)) {
       throw new Error('bruno.json not found');
     }
-    brunoConfig = JSON.parse(fs.readFileSync(brunoJsonPath, 'utf8'));
+    brunoConfig = JSON.parse(readContainedFileSyncBounded(
+      collectionPath,
+      brunoJsonPath,
+      MAX_OPENAPI_COLLECTION_FILE_BYTES
+    ));
   }
 
   // Resolve relative openapi sourceUrls to absolute so all callers get consistent paths
@@ -281,7 +565,7 @@ const loadBrunoConfig = (collectionPath) => {
 /**
  * Save bruno config to disk (bruno.json or opencollection.yml).
  */
-const saveBrunoConfig = async (collectionPath, format, brunoConfig, collectionRoot) => {
+const saveBrunoConfig = async (collectionPath, format, brunoConfig, collectionRoot, scope = null) => {
   // Convert absolute openapi sourceUrls back to collection-relative for git-shareability
   const configToSave = { ...brunoConfig };
   if (Array.isArray(configToSave?.openapi)) {
@@ -295,10 +579,10 @@ const saveBrunoConfig = async (collectionPath, format, brunoConfig, collectionRo
 
   if (format === 'yml') {
     const content = await stringifyCollection(collectionRoot, configToSave, { format });
-    await writeFile(path.join(collectionPath, 'opencollection.yml'), content);
+    await writeFileForOpenAPIScope(scope, path.join(collectionPath, 'opencollection.yml'), content);
   } else {
     const brunoJsonPath = path.join(collectionPath, 'bruno.json');
-    await writeFile(brunoJsonPath, JSON.stringify(configToSave, null, 2));
+    await writeFileForOpenAPIScope(scope, brunoJsonPath, JSON.stringify(configToSave, null, 2));
   }
 };
 
@@ -327,19 +611,24 @@ const findItemInCollection = (items, method, targetPath, currentFolderName = nul
  * Scans .bru/.yml files in the collection directory recursively.
  * Returns { filePath, request, content, fileFormat } or null.
  */
-const findRequestFileOnDisk = (dirPath, method, urlPath) => {
+const findRequestFileOnDisk = (dirPath, method, urlPath, collectionPath = dirPath) => {
   if (!fs.existsSync(dirPath)) return null;
   const files = fs.readdirSync(dirPath);
   for (const file of files) {
     const filePath = path.join(dirPath, file);
-    const stats = fs.statSync(filePath);
+    const stats = fs.lstatSync(filePath);
+    if (stats.isSymbolicLink()) continue;
     if (stats.isDirectory() && !RESERVED_FOLDER_NAMES.includes(file)) {
-      const found = findRequestFileOnDisk(filePath, method, urlPath);
+      const found = findRequestFileOnDisk(filePath, method, urlPath, collectionPath);
       if (found) return found;
     } else if (file.endsWith('.bru') || file.endsWith('.yml') || file.endsWith('.yaml')) {
       if (file.startsWith('folder.') || file.startsWith('collection.')) continue;
       try {
-        const content = fs.readFileSync(filePath, 'utf8');
+        const content = readContainedFileSyncBounded(
+          collectionPath,
+          filePath,
+          MAX_OPENAPI_COLLECTION_FILE_BYTES
+        );
         const fileFormat = file.endsWith('.yml') || file.endsWith('.yaml') ? 'yml' : 'bru';
         const request = parseRequest(content, { format: fileFormat });
         if (request?.request) {
@@ -350,6 +639,7 @@ const findRequestFileOnDisk = (dirPath, method, urlPath) => {
           }
         }
       } catch (err) {
+        if (isOpenAPICriticalError(err)) throw err;
         // Skip files that can't be parsed
       }
     }
@@ -368,9 +658,10 @@ const findRequestFileOnDisk = (dirPath, method, urlPath) => {
  * @param {string} params.content - The spec content string to save (JSON or YAML).
  * @param {string} params.sourceUrl - The source URL identifying which spec entry to update.
  */
-const saveOpenApiSpecFile = async ({ collectionPath, content, sourceUrl }) => {
+const saveOpenApiSpecFile = async ({ collectionPath, content, sourceUrl, scope = null }) => {
   const specsDir = getSpecsDir();
-  await fsExtra.ensureDir(specsDir);
+  parseSpec(content);
+  if (!scope?.transaction) fsExtra.ensureDirSync(specsDir);
 
   const resolvedUrl = resolveSourceUrl(collectionPath, sourceUrl);
   const meta = loadSpecMetadata();
@@ -388,35 +679,46 @@ const saveOpenApiSpecFile = async ({ collectionPath, content, sourceUrl }) => {
 
   // Always replace with a single entry (one spec per collection for now)
   meta[collectionPath] = [{ filename, sourceUrl: resolvedUrl }];
-  saveSpecMetadata(meta);
+  saveSpecMetadata(meta, scope);
 
-  await writeFile(path.join(specsDir, filename), content);
+  await writeFileForOpenAPIScope(scope, path.join(specsDir, filename), content);
 };
 
 /**
  * Save an OpenAPI spec file and update sync metadata (lastSyncDate, specHash) in brunoConfig.
  * Shared by both the IPC handler (connect flow) and the import flow.
  */
-const saveSpecAndUpdateMetadata = async ({ collectionPath, specContent }) => {
+const saveSpecAndUpdateMetadata = async ({ collectionPath, specContent, scope = null }) => {
+  if (!scope) {
+    const transaction = createOpenAPIFileTransaction(collectionPath);
+    const transactionScope = { assertCurrent: () => {}, transaction };
+    try {
+      const result = await saveSpecAndUpdateMetadata({
+        collectionPath,
+        specContent,
+        scope: transactionScope
+      });
+      transaction.commit();
+      return result;
+    } catch (error) {
+      transaction.abort();
+      throw error;
+    }
+  }
+
   const { format, brunoConfig, collectionRoot } = loadBrunoConfig(collectionPath);
   const sourceUrl = brunoConfig?.openapi?.[0]?.sourceUrl;
 
-  await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl });
+  await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl, scope });
 
-  let parsedSpec;
-  try {
-    parsedSpec = JSON.parse(specContent);
-  } catch {
-    parsedSpec = jsyaml.load(specContent);
-  }
-
+  const parsedSpec = parseSpec(specContent);
   const specHash = generateSpecHash(parsedSpec);
   const lastSyncDate = new Date().toISOString();
   if (brunoConfig.openapi?.[0]) {
     brunoConfig.openapi[0] = { ...brunoConfig.openapi[0], lastSyncDate, specHash };
   };
 
-  await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot);
+  await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot, scope);
 };
 
 /**
@@ -425,13 +727,20 @@ const saveSpecAndUpdateMetadata = async ({ collectionPath, specContent }) => {
 const cleanupSpecFilesForCollection = (collectionPath) => {
   const meta = loadSpecMetadata();
   const entries = meta[collectionPath] || [];
+  if (entries.length === 0) return;
+  const transaction = createOpenAPIFileTransaction(collectionPath);
+  const scope = { assertCurrent: () => {}, transaction };
   for (const entry of entries) {
-    const specPath = path.join(getSpecsDir(), entry.filename);
-    if (fs.existsSync(specPath)) fs.unlinkSync(specPath);
+    const specPath = getStoredSpecPath(entry);
+    if (fs.existsSync(specPath)) unlinkForOpenAPIScope(scope, specPath);
   }
-  if (entries.length > 0) {
-    delete meta[collectionPath];
-    saveSpecMetadata(meta);
+  delete meta[collectionPath];
+  saveSpecMetadata(meta, scope);
+  try {
+    transaction.commit();
+  } catch (error) {
+    transaction.abort();
+    throw error;
   }
 };
 
@@ -703,7 +1012,7 @@ const mergeSpecIntoRequest = (existingRequest, specItem, { fullReset = false, pr
  * Creates the folder and its folder.bru/folder.yml file if missing.
  * Returns the resolved target folder path (falls back to collectionPath on reserved/traversal names).
  */
-const ensureTagFolder = async (collectionPath, folderName, format) => {
+const ensureTagFolder = async (collectionPath, folderName, format, scope = null) => {
   const safeFolderName = sanitizeName(folderName);
   if (RESERVED_FOLDER_NAMES.some((r) => r.toLowerCase() === safeFolderName.toLowerCase())) {
     console.warn(`[OpenAPI Sync] Tag "${folderName}" sanitizes to reserved folder name "${safeFolderName}", placing requests in collection root`);
@@ -715,10 +1024,9 @@ const ensureTagFolder = async (collectionPath, folderName, format) => {
     return collectionPath;
   }
   if (!fs.existsSync(targetFolder)) {
-    fs.mkdirSync(targetFolder, { recursive: true });
     const folderBruPath = path.join(targetFolder, `folder.${format}`);
     const folderContent = await stringifyFolder({ meta: { name: safeFolderName } }, { format });
-    await writeFile(folderBruPath, folderContent);
+    await writeFileForOpenAPIScope(scope, folderBruPath, folderContent);
   }
   return targetFolder;
 };
@@ -861,24 +1169,35 @@ const compareRequestFields = (specRequest, actualRequest) => {
 const loadStoredSpecCollection = (collectionPath, brunoConfig) => {
   const sourceUrl = brunoConfig?.openapi?.[0]?.sourceUrl;
   const specEntry = sourceUrl ? getSpecEntryForUrl(collectionPath) : null;
-  const specPath = specEntry ? path.join(getSpecsDir(), specEntry.filename) : null;
+  const specPath = specEntry ? getStoredSpecPath(specEntry) : null;
 
   if (!specPath || !fs.existsSync(specPath)) {
     throw new Error('No stored spec file found. Please sync with remote spec first.');
   }
 
-  const specRaw = fs.readFileSync(specPath, 'utf8');
+  const specRaw = readStoredSpecContent(specEntry);
   const storedSpec = parseSpec(specRaw);
   const groupBy = brunoConfig?.openapi?.[0]?.groupBy || 'tags';
   return openApiToBruno(storedSpec, { groupBy });
 };
 
 const registerOpenAPISyncIpc = (mainWindow) => {
-  ipcMain.handle('renderer:check-openapi-updates', async (event, {
+  const registerOpenAPIRead = (channel, handler) => {
+    ipcMain.handle(channel, (event, args) => withAuthorizedOpenAPIRead(args, (scope) => (
+      handler(event, { ...args, collectionPath: scope.collectionPath }, scope)
+    )));
+  };
+  const registerOpenAPIMutation = (channel, handler) => {
+    ipcMain.handle(channel, (event, args) => withAuthorizedOpenAPIMutation(args, (scope) => (
+      handler(event, { ...args, collectionPath: scope.collectionPath }, scope)
+    )));
+  };
+
+  registerOpenAPIRead('renderer:check-openapi-updates', async (event, {
     collectionUid, collectionPath, sourceUrl, storedSpecHash, environmentContext
-  }) => {
+  }, { processEnvVars }) => {
     try {
-      const result = await fetchSpecFromSource({ collectionUid, collectionPath, sourceUrl, environmentContext });
+      const result = await fetchSpecFromSource({ collectionUid, collectionPath, sourceUrl, environmentContext, processEnvVars });
       if (result.error) {
         return { hasUpdates: false, error: result.error, errorCode: result.errorCode };
       }
@@ -886,13 +1205,13 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       return { hasUpdates: storedSpecHash !== remoteSpecHash, remoteSpecHash };
     } catch (error) {
       console.error('[OpenAPI Sync] Lightweight check error:', error.message);
-      return { hasUpdates: false, error: error.message };
+      return { hasUpdates: false, error: error.message, errorCode: error.code };
     }
   });
 
-  ipcMain.handle('renderer:compare-openapi-specs', async (event, {
+  registerOpenAPIRead('renderer:compare-openapi-specs', async (event, {
     collectionUid, collectionPath, sourceUrl, environmentContext
-  }) => {
+  }, { processEnvVars }) => {
     try {
       // Compare two OpenAPI specs by converting both to Bruno format and using field-level comparison.
       // This ensures specDrift uses the same comparison sensitivity as collectionDrift/remoteDrift.
@@ -974,17 +1293,17 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       };
 
       const specEntry = getSpecEntryForUrl(collectionPath);
-      const storedSpecPath = specEntry ? path.join(getSpecsDir(), specEntry.filename) : null;
+      const storedSpecPath = specEntry ? getStoredSpecPath(specEntry) : null;
 
       let storedSpec = null;
       let storedContent = '';
       const storedSpecMissing = !storedSpecPath || !fs.existsSync(storedSpecPath);
       if (!storedSpecMissing) {
-        storedContent = fs.readFileSync(storedSpecPath, 'utf8');
+        storedContent = readStoredSpecContent(specEntry);
         storedSpec = parseSpec(storedContent);
       }
 
-      const fetchResult = await fetchSpecFromSource({ collectionUid, collectionPath, sourceUrl, environmentContext });
+      const fetchResult = await fetchSpecFromSource({ collectionUid, collectionPath, sourceUrl, environmentContext, processEnvVars });
       if (fetchResult.error) {
         return {
           isValid: false,
@@ -1078,7 +1397,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Collection Drift Detection - compare stored spec (converted to bru) vs actual .bru files
-  ipcMain.handle('renderer:get-collection-drift', async (event, { collectionPath, compareSpec }) => {
+  registerOpenAPIRead('renderer:get-collection-drift', async (event, { collectionPath, compareSpec }) => {
     try {
       let brunoConfig;
       try {
@@ -1092,11 +1411,11 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       const groupBy = brunoConfig?.openapi?.[0]?.groupBy || 'tags';
 
       if (compareSpec) {
-        specToCompare = compareSpec;
+        specToCompare = assertSpecComplexity(compareSpec);
       } else {
         const driftSourceUrl = brunoConfig?.openapi?.[0]?.sourceUrl;
         const driftSpecEntry = driftSourceUrl ? getSpecEntryForUrl(collectionPath) : null;
-        const storedSpecPath = driftSpecEntry ? path.join(getSpecsDir(), driftSpecEntry.filename) : null;
+        const storedSpecPath = driftSpecEntry ? getStoredSpecPath(driftSpecEntry) : null;
 
         if (!storedSpecPath || !fs.existsSync(storedSpecPath)) {
           return {
@@ -1111,7 +1430,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           };
         }
 
-        const storedContent = fs.readFileSync(storedSpecPath, 'utf8');
+        const storedContent = readStoredSpecContent(driftSpecEntry);
         specToCompare = parseSpec(storedContent);
       }
 
@@ -1130,7 +1449,8 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           const fullPath = path.join(dirPath, entry);
           const relPath = relativePath ? path.join(relativePath, entry) : entry;
           if (RESERVED_FOLDER_NAMES.includes(entry)) continue;
-          const stats = fs.statSync(fullPath);
+          const stats = fs.lstatSync(fullPath);
+          if (stats.isSymbolicLink()) continue;
           if (stats.isDirectory()) {
             files.push(...scanCollectionFiles(fullPath, relPath));
           } else if ((entry.endsWith('.bru') || entry.endsWith('.yml') || entry.endsWith('.yaml'))
@@ -1145,7 +1465,11 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       const collectionEndpoints = [];
       for (const { fullPath, relativePath } of collectionFiles) {
         try {
-          const content = fs.readFileSync(fullPath, 'utf8');
+          const content = readContainedFileSyncBounded(
+            collectionPath,
+            fullPath,
+            MAX_OPENAPI_COLLECTION_FILE_BYTES
+          );
           const fileFormat = fullPath.endsWith('.yml') || fullPath.endsWith('.yaml') ? 'yml' : 'bru';
           const parsed = parseRequest(content, { format: fileFormat });
           if (!parsed?.request) continue;
@@ -1247,7 +1571,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Get endpoint diff data for visual comparison (spec vs collection)
-  ipcMain.handle('renderer:get-endpoint-diff-data', async (event, { collectionPath, endpointId, newSpec, preserveValues = true }) => {
+  registerOpenAPIRead('renderer:get-endpoint-diff-data', async (event, { collectionPath, endpointId, newSpec, preserveValues = true }) => {
     try {
       let brunoConfig;
       try {
@@ -1261,13 +1585,13 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       const endpointPath = pathParts.join(':'); // Rejoin in case path contains ':'
 
       // Get spec to use (new spec if provided, otherwise stored spec)
-      let specToUse = newSpec;
+      let specToUse = newSpec ? assertSpecComplexity(newSpec) : newSpec;
       if (!specToUse) {
         const diffSourceUrl = brunoConfig?.openapi?.[0]?.sourceUrl;
         const diffSpecEntry = diffSourceUrl ? getSpecEntryForUrl(collectionPath) : null;
-        const storedSpecPath = diffSpecEntry ? path.join(getSpecsDir(), diffSpecEntry.filename) : null;
+        const storedSpecPath = diffSpecEntry ? getStoredSpecPath(diffSpecEntry) : null;
         if (storedSpecPath && fs.existsSync(storedSpecPath)) {
-          const content = fs.readFileSync(storedSpecPath, 'utf8');
+          const content = readStoredSpecContent(diffSpecEntry);
           specToUse = parseSpec(content);
         }
       }
@@ -1354,8 +1678,13 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Sync modes: 'spec-only' | 'reset' | 'sync' (default)
-  ipcMain.handle('renderer:apply-openapi-sync', async (event, { collectionPath, addNewRequests, removeDeletedRequests, diff, localOnlyToRemove = [], driftedToReset = [], mode = 'sync', endpointDecisions = {}, preserveValues = true }) => {
+  registerOpenAPIMutation('renderer:apply-openapi-sync', async (event, { collectionPath, addNewRequests, removeDeletedRequests, diff, localOnlyToRemove = [], driftedToReset = [], mode = 'sync', endpointDecisions = {}, preserveValues = true }, scope) => {
     try {
+      if (!diff || typeof diff !== 'object' || Array.isArray(diff)) {
+        throw new Error('OpenAPI sync diff is required');
+      }
+      if (diff.newSpec) assertSpecComplexity(diff.newSpec);
+      if (diff.newSpecContent) parseSpec(diff.newSpecContent);
       const { format, brunoConfig, collectionRoot } = loadBrunoConfig(collectionPath);
       const sourceUrl = brunoConfig?.openapi?.[0]?.sourceUrl;
 
@@ -1363,7 +1692,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       if (mode === 'spec-only') {
         if (diff.newSpec && typeof diff.newSpec === 'object') {
           const specContent = diff.newSpecContent || JSON.stringify(diff.newSpec, null, 2);
-          await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl });
+          await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl, scope });
         }
 
         // Update sync metadata
@@ -1375,7 +1704,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           };
         }
 
-        await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot);
+        await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot, scope);
 
         return { success: true, mode: 'spec-only' };
       }
@@ -1395,14 +1724,19 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           const files = fs.readdirSync(dirPath);
           for (const file of files) {
             const filePath = path.join(dirPath, file);
-            const stats = fs.statSync(filePath);
+            const stats = fs.lstatSync(filePath);
+            if (stats.isSymbolicLink()) continue;
 
             if (stats.isDirectory() && !RESERVED_FOLDER_NAMES.includes(file)) {
               await findAndResetRequest(filePath);
             } else if ((file.endsWith('.bru') || file.endsWith('.yml') || file.endsWith('.yaml'))
               && !file.startsWith('folder.') && !file.startsWith('collection.')) {
               try {
-                const content = fs.readFileSync(filePath, 'utf8');
+                const content = readContainedFileSyncBounded(
+                  collectionPath,
+                  filePath,
+                  MAX_OPENAPI_COLLECTION_FILE_BYTES
+                );
                 const fileFormat = file.endsWith('.yml') || file.endsWith('.yaml') ? 'yml' : 'bru';
                 const existingRequest = parseRequest(content, { format: fileFormat });
 
@@ -1415,13 +1749,14 @@ const registerOpenAPISyncIpc = (mainWindow) => {
                   if (specItem) {
                     const mergedRequest = mergeSpecIntoRequest(existingRequest, specItem, { fullReset: true });
                     const newContent = await stringifyRequestViaWorker(mergedRequest, { format: fileFormat });
-                    await writeFile(filePath, newContent);
+                    await writeFileForOpenAPIScope(scope, filePath, newContent);
 
                     // Mark as processed
                     specItemsMap.delete(id);
                   }
                 }
               } catch (err) {
+                if (isOpenAPICriticalError(err)) throw err;
                 console.error(`Error resetting file ${filePath}:`, err);
               }
             }
@@ -1434,17 +1769,17 @@ const registerOpenAPISyncIpc = (mainWindow) => {
         for (const [, specItem] of specItemsMap) {
           let targetFolder = collectionPath;
           if (specItem.folderName && groupBy === 'tags') {
-            targetFolder = await ensureTagFolder(collectionPath, specItem.folderName, format);
+            targetFolder = await ensureTagFolder(collectionPath, specItem.folderName, format, scope);
           }
 
           const requestContent = await stringifyRequestViaWorker(specItem, { format });
           const sanitizedFilename = `${sanitizeName(specItem.name || path.basename(specItem.filename || '', `.${format}`))}.${format}`;
-          await writeFile(path.join(targetFolder, sanitizedFilename), requestContent);
+          await writeFileForOpenAPIScope(scope, path.join(targetFolder, sanitizedFilename), requestContent);
         }
 
         // Save spec in original format
         const specContent = diff.newSpecContent || JSON.stringify(diff.newSpec, null, 2);
-        await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl });
+        await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl, scope });
 
         // Update sync metadata
         if (brunoConfig.openapi?.[0]) {
@@ -1455,7 +1790,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           };
         }
 
-        await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot);
+        await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot, scope);
 
         return { success: true, mode: 'reset' };
       }
@@ -1480,14 +1815,19 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           const files = fs.readdirSync(dirPath);
           for (const file of files) {
             const filePath = path.join(dirPath, file);
-            const stats = fs.statSync(filePath);
+            const stats = fs.lstatSync(filePath);
+            if (stats.isSymbolicLink()) continue;
 
             if (stats.isDirectory() && !RESERVED_FOLDER_NAMES.includes(file)) {
               findAndRemoveRequest(filePath);
             } else if ((file.endsWith('.bru') || file.endsWith('.yml') || file.endsWith('.yaml'))
               && !file.startsWith('folder.') && !file.startsWith('collection.')) {
               try {
-                const content = fs.readFileSync(filePath, 'utf8');
+                const content = readContainedFileSyncBounded(
+                  collectionPath,
+                  filePath,
+                  MAX_OPENAPI_COLLECTION_FILE_BYTES
+                );
                 const request = parseRequest(content, { format: file.endsWith('.yml') || file.endsWith('.yaml') ? 'yml' : 'bru' });
 
                 if (request?.request) {
@@ -1500,13 +1840,14 @@ const registerOpenAPISyncIpc = (mainWindow) => {
                     for (const removed of diff.removed) {
                       const removedPath = normalizeUrlPath(removed.path);
                       if (method === removed.method.toUpperCase() && url === removedPath) {
-                        fs.unlinkSync(filePath);
+                        unlinkForOpenAPIScope(scope, filePath);
                         break;
                       }
                     }
                   }
                 }
               } catch (err) {
+                if (isOpenAPICriticalError(err)) throw err;
                 console.error(`Error parsing file ${filePath}:`, err);
               }
             }
@@ -1530,16 +1871,21 @@ const registerOpenAPISyncIpc = (mainWindow) => {
             if (fs.existsSync(fullPath)) {
               try {
                 const fileFormat = fullPath.endsWith('.yml') || fullPath.endsWith('.yaml') ? 'yml' : 'bru';
-                const content = fs.readFileSync(fullPath, 'utf8');
+                const content = readContainedFileSyncBounded(
+                  collectionPath,
+                  fullPath,
+                  MAX_OPENAPI_COLLECTION_FILE_BYTES
+                );
                 const parsed = parseRequest(content, { format: fileFormat });
                 if (parsed?.request) {
                   const fileMethod = parsed.request.method?.toUpperCase();
                   const fileUrlPath = normalizeUrlPath(parsed.request.url);
                   if (fileMethod === endpoint.method && fileUrlPath === endpoint.path) {
-                    fs.unlinkSync(fullPath);
+                    unlinkForOpenAPIScope(scope, fullPath);
                   }
                 }
               } catch (err) {
+                if (isOpenAPICriticalError(err)) throw err;
                 console.error(`[OpenAPI Sync] Error verifying file before removal ${endpoint.filePath}:`, err);
               }
             }
@@ -1560,17 +1906,17 @@ const registerOpenAPISyncIpc = (mainWindow) => {
             if (existingFile) {
               const mergedRequest = mergeSpecIntoRequest(existingFile.request, newItem, { preserveValues });
               const content = await stringifyRequestViaWorker(mergedRequest, { format: existingFile.fileFormat });
-              await writeFile(existingFile.filePath, content);
+              await writeFileForOpenAPIScope(scope, existingFile.filePath, content);
             } else {
               // Truly new — create file in the appropriate folder
               let targetFolder = collectionPath;
               if (result.folderName && groupBy === 'tags') {
-                targetFolder = await ensureTagFolder(collectionPath, result.folderName, format);
+                targetFolder = await ensureTagFolder(collectionPath, result.folderName, format, scope);
               }
 
               const requestContent = await stringifyRequestViaWorker(newItem, { format });
               const sanitizedFilename = `${sanitizeName(newItem.name || path.basename(newItem.filename || '', `.${format}`))}.${format}`;
-              await writeFile(path.join(targetFolder, sanitizedFilename), requestContent);
+              await writeFileForOpenAPIScope(scope, path.join(targetFolder, sanitizedFilename), requestContent);
             }
           }
         }
@@ -1597,7 +1943,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
           if (newItem && existingFile) {
             const mergedRequest = mergeSpecIntoRequest(existingFile.request, newItem, { preserveValues });
             const content = await stringifyRequestViaWorker(mergedRequest, { format: existingFile.fileFormat });
-            await writeFile(existingFile.filePath, content);
+            await writeFileForOpenAPIScope(scope, existingFile.filePath, content);
           }
         }
       }
@@ -1609,10 +1955,10 @@ const registerOpenAPISyncIpc = (mainWindow) => {
         let driftCollection = newCollection;
         if (!driftCollection) {
           const applySpecEntry = getSpecEntryForUrl(collectionPath);
-          const storedSpecPath = applySpecEntry ? path.join(getSpecsDir(), applySpecEntry.filename) : null;
+          const storedSpecPath = applySpecEntry ? getStoredSpecPath(applySpecEntry) : null;
           if (storedSpecPath && fs.existsSync(storedSpecPath)) {
             try {
-              driftCollection = openApiToBruno(parseSpec(fs.readFileSync(storedSpecPath, 'utf8')), { groupBy });
+              driftCollection = openApiToBruno(parseSpec(readStoredSpecContent(applySpecEntry)), { groupBy });
             } catch (err) {
               console.error('[OpenAPI Sync] Error converting stored spec for drift reset:', err);
             }
@@ -1637,12 +1983,17 @@ const registerOpenAPISyncIpc = (mainWindow) => {
               if (fs.existsSync(fullPath)) {
                 try {
                   const fileFormat = fullPath.endsWith('.yml') || fullPath.endsWith('.yaml') ? 'yml' : 'bru';
-                  const existingContent = fs.readFileSync(fullPath, 'utf8');
+                  const existingContent = readContainedFileSyncBounded(
+                    collectionPath,
+                    fullPath,
+                    MAX_OPENAPI_COLLECTION_FILE_BYTES
+                  );
                   const existingRequest = parseRequest(existingContent, { format: fileFormat });
                   const mergedRequest = mergeSpecIntoRequest(existingRequest, specItem, { fullReset: true });
                   const content = await stringifyRequestViaWorker(mergedRequest, { format: fileFormat });
-                  await writeFile(fullPath, content);
+                  await writeFileForOpenAPIScope(scope, fullPath, content);
                 } catch (err) {
+                  if (isOpenAPICriticalError(err)) throw err;
                   console.error(`[OpenAPI Sync] Error resetting drifted endpoint ${endpoint.id}:`, err);
                 }
               }
@@ -1654,7 +2005,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       // Save spec only if we have a valid spec
       if (diff.newSpec && typeof diff.newSpec === 'object') {
         const specContent = diff.newSpecContent || JSON.stringify(diff.newSpec, null, 2);
-        await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl });
+        await saveOpenApiSpecFile({ collectionPath, content: specContent, sourceUrl, scope });
       }
 
       if (brunoConfig.openapi?.[0]) {
@@ -1669,7 +2020,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
         brunoConfig.openapi[0] = updated;
       }
 
-      await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot);
+      await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot, scope);
 
       return { success: true };
     } catch (error) {
@@ -1679,7 +2030,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Update OpenAPI sync configuration (e.g., source URL)
-  ipcMain.handle('renderer:update-openapi-sync-config', async (event, { collectionPath, config }) => {
+  registerOpenAPIMutation('renderer:update-openapi-sync-config', async (event, { collectionPath, config }, scope) => {
     try {
       const { format, brunoConfig, collectionRoot } = loadBrunoConfig(collectionPath);
 
@@ -1702,6 +2053,19 @@ const registerOpenAPISyncIpc = (mainWindow) => {
         throw new Error('Invalid URL: only http and https URLs are allowed');
       }
 
+      if (!isValidHttpUrl(sanitizedConfig.sourceUrl)) {
+        const localResult = readLocalSpecContent(collectionPath, sanitizedConfig.sourceUrl);
+        if (localResult.error) {
+          const error = new Error(localResult.error);
+          error.code = localResult.errorCode;
+          throw error;
+        }
+        const localSpec = parseSpec(localResult.content);
+        if (!isValidOpenApiSpec(localSpec)) {
+          throw new Error('The local source does not contain a valid OpenAPI 3.x specification');
+        }
+      }
+
       // Resolve to absolute for consistent internal handling (saveBrunoConfig converts back to relative)
       sanitizedConfig.sourceUrl = resolveSourceUrl(collectionPath, sanitizedConfig.sourceUrl);
 
@@ -1716,7 +2080,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       }
 
       // Save updated config
-      await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot);
+      await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot, scope);
 
       return { success: true };
     } catch (error) {
@@ -1726,9 +2090,9 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Save OpenAPI spec file and update sync metadata (used by both connect and import flows)
-  ipcMain.handle('renderer:save-openapi-spec', async (event, { collectionPath, specContent }) => {
+  registerOpenAPIMutation('renderer:save-openapi-spec', async (event, { collectionPath, specContent }, scope) => {
     try {
-      await saveSpecAndUpdateMetadata({ collectionPath, specContent });
+      await saveSpecAndUpdateMetadata({ collectionPath, specContent, scope });
       return { success: true };
     } catch (error) {
       console.error('Error saving OpenAPI spec file:', error);
@@ -1737,11 +2101,11 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Fetch OpenAPI spec content from a remote URL or local file path
-  ipcMain.handle('renderer:fetch-openapi-spec', async (event, {
+  registerOpenAPIRead('renderer:fetch-openapi-spec', async (event, {
     collectionUid, collectionPath, sourceUrl, environmentContext
-  }) => {
+  }, { processEnvVars }) => {
     try {
-      const result = await fetchSpecFromSource({ collectionUid, collectionPath, sourceUrl, environmentContext });
+      const result = await fetchSpecFromSource({ collectionUid, collectionPath, sourceUrl, environmentContext, processEnvVars });
       if (result.error) return { error: result.error, errorCode: result.errorCode };
       if (!isValidOpenApiSpec(result.spec)) {
         const error = result.spec?.swagger
@@ -1751,41 +2115,41 @@ const registerOpenAPISyncIpc = (mainWindow) => {
       }
       return { content: result.content };
     } catch (error) {
-      return { error: error.message || 'Failed to fetch spec' };
+      return { error: error.message || 'Failed to fetch spec', errorCode: error.code };
     }
   });
 
   // Read stored OpenAPI spec file from AppData
-  ipcMain.handle('renderer:read-openapi-spec', async (event, { collectionPath }) => {
+  registerOpenAPIRead('renderer:read-openapi-spec', async (event, { collectionPath }) => {
     try {
       const entry = getSpecEntryForUrl(collectionPath);
       if (!entry) return { error: 'Spec file not found' };
-      const specPath = path.join(getSpecsDir(), entry.filename);
+      const specPath = getStoredSpecPath(entry);
       if (!fs.existsSync(specPath)) return { error: 'Spec file not found' };
-      return { content: fs.readFileSync(specPath, 'utf8') };
+      return { content: readStoredSpecContent(entry) };
     } catch (error) {
       return { error: error.message || 'Failed to read spec file' };
     }
   });
 
   // Remove OpenAPI sync configuration (disconnect sync)
-  ipcMain.handle('renderer:remove-openapi-sync-config', async (event, { collectionPath, deleteSpecFile = false }) => {
+  registerOpenAPIMutation('renderer:remove-openapi-sync-config', async (event, { collectionPath, deleteSpecFile = false }, scope) => {
     try {
       const { format, brunoConfig, collectionRoot } = loadBrunoConfig(collectionPath);
 
       // Remove openapi config
       delete brunoConfig.openapi;
-      await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot);
+      await saveBrunoConfig(collectionPath, format, brunoConfig, collectionRoot, scope);
 
       // Remove spec file and metadata for this collection
       const meta = loadSpecMetadata();
       const entry = (meta[collectionPath] || [])[0];
       if (entry && deleteSpecFile) {
-        const specPath = path.join(getSpecsDir(), entry.filename);
-        if (fs.existsSync(specPath)) fs.unlinkSync(specPath);
+        const specPath = getStoredSpecPath(entry);
+        if (fs.existsSync(specPath)) unlinkForOpenAPIScope(scope, specPath);
       }
       delete meta[collectionPath];
-      saveSpecMetadata(meta);
+      saveSpecMetadata(meta, scope);
 
       return { success: true };
     } catch (error) {
@@ -1795,7 +2159,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Add missing endpoints to collection (from stored spec)
-  ipcMain.handle('renderer:add-missing-endpoints', async (event, { collectionPath, endpoints }) => {
+  registerOpenAPIMutation('renderer:add-missing-endpoints', async (event, { collectionPath, endpoints }, scope) => {
     try {
       const { format, brunoConfig } = loadBrunoConfig(collectionPath);
       const groupBy = brunoConfig?.openapi?.[0]?.groupBy || 'tags';
@@ -1811,12 +2175,12 @@ const registerOpenAPISyncIpc = (mainWindow) => {
 
           // Use folder name from spec collection structure
           if (folderName && groupBy === 'tags') {
-            targetFolder = await ensureTagFolder(collectionPath, folderName, format);
+            targetFolder = await ensureTagFolder(collectionPath, folderName, format, scope);
           }
 
           const requestContent = await stringifyRequestViaWorker(specItem, { format });
           const sanitizedFilename = `${sanitizeName(specItem.name || path.basename(specItem.filename || '', `.${format}`))}.${format}`;
-          await writeFile(path.join(targetFolder, sanitizedFilename), requestContent);
+          await writeFileForOpenAPIScope(scope, path.join(targetFolder, sanitizedFilename), requestContent);
           addedCount++;
         }
       }
@@ -1829,7 +2193,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Reset modified endpoints to match the spec
-  ipcMain.handle('renderer:reset-endpoints-to-spec', async (event, { collectionPath, endpoints }) => {
+  registerOpenAPIMutation('renderer:reset-endpoints-to-spec', async (event, { collectionPath, endpoints }, scope) => {
     try {
       const { brunoConfig } = loadBrunoConfig(collectionPath);
       const specCollection = loadStoredSpecCollection(collectionPath, brunoConfig);
@@ -1847,13 +2211,18 @@ const registerOpenAPISyncIpc = (mainWindow) => {
 
           try {
             const fileFormat = endpoint.pathname.endsWith('.yml') || endpoint.pathname.endsWith('.yaml') ? 'yml' : 'bru';
-            const existingContent = fs.readFileSync(endpoint.pathname, 'utf8');
+            const existingContent = readContainedFileSyncBounded(
+              collectionPath,
+              endpoint.pathname,
+              MAX_OPENAPI_COLLECTION_FILE_BYTES
+            );
             const existingRequest = parseRequest(existingContent, { format: fileFormat });
             const mergedRequest = mergeSpecIntoRequest(existingRequest, specItem, { fullReset: true });
             const requestContent = await stringifyRequestViaWorker(mergedRequest, { format: fileFormat });
-            await writeFile(endpoint.pathname, requestContent);
+            await writeFileForOpenAPIScope(scope, endpoint.pathname, requestContent);
             resetCount++;
           } catch (err) {
+            if (isOpenAPICriticalError(err)) throw err;
             console.error(`[OpenAPI Sync] Error resetting endpoint ${endpoint.pathname}:`, err);
           }
         }
@@ -1867,7 +2236,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
   });
 
   // Delete endpoints from collection
-  ipcMain.handle('renderer:delete-endpoints', async (event, { collectionPath, endpoints }) => {
+  registerOpenAPIMutation('renderer:delete-endpoints', async (event, { collectionPath, endpoints }, scope) => {
     try {
       let deletedCount = 0;
 
@@ -1877,7 +2246,7 @@ const registerOpenAPISyncIpc = (mainWindow) => {
             console.error(`[OpenAPI Sync] Path traversal blocked in delete-endpoints: ${endpoint.pathname}`);
             continue;
           }
-          fs.unlinkSync(endpoint.pathname);
+          unlinkForOpenAPIScope(scope, endpoint.pathname);
           deletedCount++;
         }
       }
@@ -1905,6 +2274,9 @@ if (process.env.NODE_ENV === 'test') {
     mergeAuth,
     mergeBody,
     mergeSpecIntoRequest,
-    compareRequestFields
+    compareRequestFields,
+    MAX_OPENAPI_SPEC_BYTES,
+    MAX_OPENAPI_SPEC_DEPTH,
+    MAX_OPENAPI_SPEC_NODES
   };
 }

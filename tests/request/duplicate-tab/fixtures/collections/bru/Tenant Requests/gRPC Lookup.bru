@@ -1,0 +1,22 @@
+meta {
+  name: gRPC Lookup
+  type: grpc
+  seq: 3
+}
+
+grpc {
+  url:
+  method:
+  body: grpc
+  auth: inherit
+  methodType: unary
+}
+
+body:grpc {
+  name: message 1
+  content: '''
+    {
+      "id": "tenant-1"
+    }
+  '''
+}

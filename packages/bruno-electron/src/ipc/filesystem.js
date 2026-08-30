@@ -10,7 +10,7 @@ const {
   isFile,
   isDirectory
 } = require('../utils/filesystem');
-const { findUniqueFolderName } = require('../utils/collection-import');
+const { findUniqueFolderName } = require('../app/collection-import');
 
 const registerFilesystemIpc = (mainWindow) => {
   ipcMain.handle('renderer:browse-directory', async (event, pathname, request) => {

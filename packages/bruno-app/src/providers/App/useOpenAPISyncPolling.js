@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { checkActiveWorkspaceCollectionsForUpdates } from 'providers/ReduxStore/slices/openapi-sync';
+import {
+  checkActiveWorkspaceCollectionsForUpdates,
+  startOpenAPIPollSession,
+  stopOpenAPIPollSession
+} from 'providers/ReduxStore/slices/openapi-sync';
 import { normalizePath } from 'utils/common/path';
+import { uuid } from 'utils/common';
 
 const POLL_INTERVAL = 5 * 60 * 1000; // 5 minutes
 
@@ -40,14 +45,17 @@ const useOpenAPISyncPolling = () => {
       return;
     }
 
+    const pollSessionToken = uuid();
+    dispatch(startOpenAPIPollSession({ workspaceUid: activeWorkspaceUid, token: pollSessionToken }));
+
     // Initial check after a short delay (to let the app initialize)
     const initialTimeout = setTimeout(() => {
-      dispatch(checkActiveWorkspaceCollectionsForUpdates());
+      dispatch(checkActiveWorkspaceCollectionsForUpdates(pollSessionToken));
     }, 10000); // 10 seconds after app starts
 
     // Set up polling interval
     intervalRef.current = setInterval(() => {
-      dispatch(checkActiveWorkspaceCollectionsForUpdates());
+      dispatch(checkActiveWorkspaceCollectionsForUpdates(pollSessionToken));
     }, POLL_INTERVAL);
 
     return () => {
@@ -56,8 +64,9 @@ const useOpenAPISyncPolling = () => {
         clearInterval(intervalRef.current);
         intervalRef.current = null;
       }
+      dispatch(stopOpenAPIPollSession({ workspaceUid: activeWorkspaceUid, token: pollSessionToken }));
     };
-  }, [dispatch, pollingEnabled, hasSyncableCollections]);
+  }, [activeWorkspaceUid, dispatch, pollingEnabled, hasSyncableCollections]);
 
   return null;
 };

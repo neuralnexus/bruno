@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { flattenItems, isItemARequest, hasRequestChanges, findCollectionByUid } from 'utils/collections';
 import { pluralizeWord } from 'utils/common';
-import { saveRequest, saveMultipleRequests, moveCollectionToWorkspace } from 'providers/ReduxStore/slices/collections/actions';
+import { closeTabs, saveRequest, saveMultipleRequests, moveCollectionToWorkspace } from 'providers/ReduxStore/slices/collections/actions';
 import { deleteRequestDraft } from 'providers/ReduxStore/slices/collections';
 import { IconAlertTriangle, IconDeviceFloppy } from '@tabler/icons';
 import Modal from 'components/Modal';
@@ -85,18 +85,19 @@ const ConfirmMoveDrafts = ({ onClose, collection, collectionUid }) => {
     }
   };
 
-  const handleDiscardAll = () => {
+  const handleDiscardAll = async () => {
     if (isMoving) {
       return;
     }
     setIsMoving(true);
-    // Discard all drafts (both regular and transient), then move
-    allDrafts.forEach((draft) => {
+    currentDrafts.forEach((draft) => {
       dispatch(deleteRequestDraft({
         collectionUid: collectionUid,
         itemUid: draft.uid
       }));
     });
+
+    await dispatch(closeTabs({ tabUids: currentTransientDrafts.map((draft) => draft.uid) }));
 
     moveAndClose();
   };

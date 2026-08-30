@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import classnames from 'classnames';
 import cloneDeep from 'lodash/cloneDeep';
 import get from 'lodash/get';
-import { useDispatch, useSelector } from 'react-redux';
-import { sendNetworkRequest } from 'utils/network/index';
+import { useDispatch, useSelector, useStore } from 'react-redux';
+import { getActiveWorkspaceContext, sendNetworkRequest } from 'utils/network/index';
 import {
   findEnvironmentInCollection,
   findItemInCollectionByPathname,
@@ -158,7 +158,7 @@ const COLLECTION_CTX_BOOTSTRAP = `<script>
 
 const listRequestSummaries = (collection) =>
   flattenItems(collection?.items || [])
-    .filter(isItemARequest)
+    .filter((item) => isItemARequest(item) && !item.isTransient)
     .map((it) => ({
       uid: it.uid,
       name: it.name,
@@ -170,6 +170,7 @@ const listRequestSummaries = (collection) =>
 
 const CollectionApp = ({ item, collection }) => {
   const dispatch = useDispatch();
+  const store = useStore();
   const { displayedTheme, theme, themeVariantLight, themeVariantDark } = useTheme();
   const preferences = useSelector((state) => state.app.preferences);
   const [view, setView] = useState('preview');
@@ -226,6 +227,9 @@ const CollectionApp = ({ item, collection }) => {
       if (!isItemARequest(target)) {
         throw new Error(`Item is not a request: ${pathname}`);
       }
+      if (target.isTransient) {
+        throw new Error(`Transient request cannot be run from a collection app: ${pathname}`);
+      }
 
       const requestUid = uuid();
       const requestItem = cloneDeep(target.draft || target);
@@ -243,7 +247,8 @@ const CollectionApp = ({ item, collection }) => {
         ...runtimeOverrides
       };
 
-      const result = await sendNetworkRequest(requestItem, collection, environment, mergedRuntime);
+      const workspaceContext = getActiveWorkspaceContext(store.getState());
+      const result = await sendNetworkRequest(requestItem, collection, environment, mergedRuntime, workspaceContext);
 
       if (result?.error) {
         const errorMessage = typeof result.error === 'string'
@@ -271,7 +276,7 @@ const CollectionApp = ({ item, collection }) => {
 
       return projectResponse(result);
     },
-    [collection, environment, dispatch]
+    [collection, environment, dispatch, store]
   );
 
   // pushToGuest is produced by useAppWebview, which itself needs handleGuestMessage —

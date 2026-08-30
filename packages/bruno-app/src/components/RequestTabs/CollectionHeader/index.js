@@ -24,8 +24,7 @@ import IconSparkles from 'components/Icons/IconSparkles';
 import OpenAPISyncIcon from 'components/Icons/OpenAPISync';
 import { switchWorkspace, renameWorkspaceAction, exportWorkspaceAction, confirmWorkspaceCreation, cancelWorkspaceCreation } from 'providers/ReduxStore/slices/workspaces/actions';
 import { updateWorkspace } from 'providers/ReduxStore/slices/workspaces';
-import { showInFolder } from 'providers/ReduxStore/slices/collections/actions';
-import { toggleCollectionFileMode } from 'providers/ReduxStore/slices/collections';
+import { showInFolder, toggleFileMode } from 'providers/ReduxStore/slices/collections/actions';
 import { toggleAiSidebar } from 'providers/ReduxStore/slices/chat';
 import { showMigrateToYmlModal } from 'providers/ReduxStore/slices/collection-migration';
 import { findItemInCollection, findItemInCollectionByPathname } from 'utils/collections';
@@ -47,6 +46,7 @@ import { normalizePath } from 'utils/common/path';
 import classNames from 'classnames';
 import StyledWrapper from './StyledWrapper';
 import { useTheme } from 'providers/Theme';
+import { getOpenAPISyncScopeKey } from 'providers/ReduxStore/slices/openapi-sync';
 import { useBetaFeature, BETA_FEATURES } from 'utils/beta-features';
 import CreateMockServerModal from 'components/MockServer/CreateMockServerModal';
 import { getMockServerInstances, openMockServerDashboard } from 'utils/mock-server/mock-server-instances';
@@ -203,8 +203,9 @@ const CollectionHeader = ({ collection, isScratchCollection }) => {
   }
 
   const hasOpenApiSyncConfigured = collection?.brunoConfig?.openapi?.[0]?.sourceUrl;
-  const hasOpenApiUpdates = hasOpenApiSyncConfigured && collectionUpdates[collection.uid]?.hasUpdates;
-  const hasOpenApiError = hasOpenApiSyncConfigured && collectionUpdates[collection.uid]?.error;
+  const openApiSyncScopeKey = getOpenAPISyncScopeKey(currentWorkspace?.uid, collection.uid);
+  const hasOpenApiUpdates = hasOpenApiSyncConfigured && collectionUpdates[openApiSyncScopeKey]?.hasUpdates;
+  const hasOpenApiError = hasOpenApiSyncConfigured && collectionUpdates[openApiSyncScopeKey]?.error;
 
   // Get mounted collections for the current workspace (excluding scratch collections)
   const mountedCollections = collections.filter((c) => {
@@ -313,10 +314,12 @@ const CollectionHeader = ({ collection, isScratchCollection }) => {
     setShowCreateMockServerModal(true);
   };
 
-  const handleFileModeClick = () => {
+  const handleFileModeClick = (desiredMode) => {
     dispatch(
-      toggleCollectionFileMode({
-        collectionUid: collection.uid
+      toggleFileMode({
+        collectionUid: collection.uid,
+        itemUid: activeItem?.uid,
+        desiredMode
       })
     );
   };
@@ -327,7 +330,7 @@ const CollectionHeader = ({ collection, isScratchCollection }) => {
     // File mode is exposed via the Request/App/File view-mode toggle when the active
     // request has apps enabled; keep it in the overflow as a fallback everywhere else.
     ...(!appAvailable
-      ? [{ id: 'file-mode', label: collection.fileMode ? 'Switch to Code Mode' : 'Switch to File Mode', leftSection: collection.fileMode ? IconFileOff : IconFileCode, onClick: handleFileModeClick }]
+      ? [{ id: 'file-mode', label: collection.fileMode ? 'Switch to Code Mode' : 'Switch to File Mode', leftSection: collection.fileMode ? IconFileOff : IconFileCode, onClick: () => handleFileModeClick(!collection.fileMode) }]
       : []),
     ...(!hasOpenApiSyncConfigured
       ? [{ id: 'openapi-sync', label: 'OpenAPI', leftSection: OpenAPISyncIcon, onClick: viewOpenApiSync }]
@@ -700,7 +703,7 @@ const CollectionHeader = ({ collection, isScratchCollection }) => {
                       aria-label="Request view"
                       className={`mode-btn ${!appEnabled && !collection.fileMode ? 'active' : ''}`}
                       onClick={() => {
-                        if (collection.fileMode) handleFileModeClick();
+                        handleFileModeClick(false);
                         if (appEnabled) handleToggleAppMode(false);
                       }}
                     >
@@ -714,7 +717,7 @@ const CollectionHeader = ({ collection, isScratchCollection }) => {
                       aria-label="App view"
                       className={`mode-btn ${appEnabled && !collection.fileMode ? 'active' : ''}`}
                       onClick={() => {
-                        if (collection.fileMode) handleFileModeClick();
+                        handleFileModeClick(false);
                         if (!appEnabled) handleToggleAppMode(true);
                       }}
                     >
@@ -729,7 +732,7 @@ const CollectionHeader = ({ collection, isScratchCollection }) => {
                       className={`mode-btn ${collection.fileMode ? 'active' : ''}`}
                       onClick={() => {
                         if (appEnabled) handleToggleAppMode(false);
-                        if (!collection.fileMode) handleFileModeClick();
+                        handleFileModeClick(true);
                       }}
                     >
                       <IconFileCode size={16} strokeWidth={1.5} />

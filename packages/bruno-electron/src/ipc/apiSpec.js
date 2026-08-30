@@ -9,16 +9,24 @@ const { proxySwaggerFetch } = require('./swagger-fetch');
 const path = require('path');
 const fs = require('fs');
 
-const registerRendererEventHandlers = (mainWindow, watcher, lastOpenedApiSpecs) => {
+const registerRendererEventHandlers = (
+  mainWindow,
+  watcher,
+  workspaceConfigCoordinator = null
+) => {
+  const workspaceOptions = (workspacePath) => ({ workspacePath, workspaceConfigCoordinator });
+  const removeApiSpec = workspaceConfigCoordinator
+    ? (...args) => workspaceConfigCoordinator.removeApiSpecFromWorkspace(...args)
+    : removeApiSpecFromWorkspace;
   ipcMain.handle('renderer:open-api-spec', (event, workspacePath = null) => {
     if (watcher && mainWindow) {
-      openApiSpecDialog(mainWindow, watcher, { workspacePath });
+      openApiSpecDialog(mainWindow, watcher, workspaceOptions(workspacePath));
     }
   });
 
   ipcMain.handle('renderer:open-api-spec-file', (event, apiSpecPath, workspacePath = null) => {
     if (watcher && mainWindow) {
-      openApiSpec(mainWindow, watcher, apiSpecPath, { workspacePath });
+      openApiSpec(mainWindow, watcher, apiSpecPath, workspaceOptions(workspacePath));
     }
   });
 
@@ -46,7 +54,7 @@ const registerRendererEventHandlers = (mainWindow, watcher, lastOpenedApiSpecs) 
         throw new Error(`path: ${pathname} already exists`);
       }
       await writeFile(pathname, content);
-      openApiSpec(mainWindow, watcher, pathname, { workspacePath });
+      openApiSpec(mainWindow, watcher, pathname, workspaceOptions(workspacePath));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -62,7 +70,7 @@ const registerRendererEventHandlers = (mainWindow, watcher, lastOpenedApiSpecs) 
           const workspaceFilePath = path.join(workspacePath, 'workspace.yml');
 
           if (fs.existsSync(workspaceFilePath)) {
-            await removeApiSpecFromWorkspace(workspacePath, pathname);
+            await removeApiSpec(workspacePath, pathname);
           }
         }
       }
@@ -114,7 +122,7 @@ const registerRendererEventHandlers = (mainWindow, watcher, lastOpenedApiSpecs) 
   });
 };
 
-const registerMainEventHandlers = (mainWindow, watcher, lastOpenedApiSpecs) => {
+const registerMainEventHandlers = (mainWindow, watcher) => {
   ipcMain.handle('main:open-api-spec', () => {
     if (watcher && mainWindow) {
       openApiSpecDialog(mainWindow, watcher);
@@ -125,9 +133,13 @@ const registerMainEventHandlers = (mainWindow, watcher, lastOpenedApiSpecs) => {
   });
 };
 
-const registerApiSpecIpc = (mainWindow, watcher, lastOpenedApiSpecs) => {
-  registerRendererEventHandlers(mainWindow, watcher, lastOpenedApiSpecs);
-  registerMainEventHandlers(mainWindow, watcher, lastOpenedApiSpecs);
+const registerApiSpecIpc = (
+  mainWindow,
+  watcher,
+  workspaceConfigCoordinator = null
+) => {
+  registerRendererEventHandlers(mainWindow, watcher, workspaceConfigCoordinator);
+  registerMainEventHandlers(mainWindow, watcher);
 };
 
 module.exports = registerApiSpecIpc;

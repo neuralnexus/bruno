@@ -1,14 +1,13 @@
-import React, { useCallback, useState, useRef, Fragment, useMemo, useEffect } from 'react';
+import React, { useState, useRef, Fragment, useMemo, useEffect } from 'react';
 import get from 'lodash/get';
 import { makeTabPermanent, syncTabUid } from 'providers/ReduxStore/slices/tabs';
-import { saveRequest, saveCollectionRoot, saveFolderRoot, saveEnvironment, saveCollectionSettings, closeTabs, saveFile } from 'providers/ReduxStore/slices/collections/actions';
+import { saveRequest, saveCollectionRoot, saveFolderRoot, saveEnvironment, saveCollectionSettings, closeTabs, saveFile, duplicateRequestAsTransient } from 'providers/ReduxStore/slices/collections/actions';
 import useKeybinding from 'hooks/useKeybinding';
 import { deleteRequestDraft, deleteCollectionDraft, deleteFolderDraft, clearEnvironmentsDraft, addSaveTransientRequestModal } from 'providers/ReduxStore/slices/collections';
-import { clearGlobalEnvironmentDraft } from 'providers/ReduxStore/slices/global-environments';
-import { saveGlobalEnvironment } from 'providers/ReduxStore/slices/global-environments';
+import { clearGlobalEnvironmentDraft, saveGlobalEnvironment } from 'providers/ReduxStore/slices/global-environments';
 import { useTheme } from 'providers/Theme';
 import { useDispatch, useSelector } from 'react-redux';
-import { findItemInCollection, findItemInCollectionByPathname, hasRequestChanges, areItemsLoading, isItemTransientRequest } from 'utils/collections';
+import { findItemInCollection, findItemInCollectionByPathname, hasRequestChanges, areItemsLoading, isItemARequest, isItemTransientRequest } from 'utils/collections';
 import { resolveNewRequestTarget } from './resolveNewRequestTarget';
 import ConfirmRequestClose from './ConfirmRequestClose';
 import ConfirmCollectionClose from './ConfirmCollectionClose';
@@ -30,6 +29,15 @@ import { isEnvironmentValidationError } from 'utils/environments';
 import ExampleTab from '../ExampleTab';
 import MockResponseTab from 'components/MockServer/RequestTabs/MockResponseTab';
 import toast from 'react-hot-toast';
+import { formatIpcError } from 'utils/common/error';
+
+export const runSaveShortcut = (save) => {
+  try {
+    return Promise.resolve(save()).catch(() => undefined);
+  } catch {
+    return Promise.resolve();
+  }
+};
 
 const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUid, hasOverflow, setHasOverflow, dropdownContainerRef }) => {
   const dispatch = useDispatch();
@@ -285,16 +293,16 @@ const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUi
       }
     } else if (tab.type === 'folder-settings') {
       if (folder) {
-        dispatch(saveFolderRoot(collection.uid, folder.uid));
+        runSaveShortcut(() => dispatch(saveFolderRoot(collection.uid, folder.uid)));
       }
     } else if (tab.type === 'collection-settings') {
-      dispatch(saveCollectionSettings(collection.uid));
+      runSaveShortcut(() => dispatch(saveCollectionSettings(collection.uid)));
     } else if (item && item.uid) {
       if (hasChanges || isItemTransientRequest(item)) {
         if (item.type === 'js' || collection.fileMode) {
-          dispatch(saveFile(item.draft?.raw ?? item.raw, tab.uid, tab.collectionUid));
+          runSaveShortcut(() => dispatch(saveFile(item.draft?.raw ?? item.raw, tab.uid, tab.collectionUid)));
         } else {
-          dispatch(saveRequest(tab.uid, tab.collectionUid));
+          runSaveShortcut(() => dispatch(saveRequest(tab.uid, tab.collectionUid)));
         }
       }
     }
@@ -586,15 +594,17 @@ const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUi
             setShowConfirmClose(false);
           }}
           onSaveAndClose={() => {
+            if (isItemTransientRequest(item)) {
+              dispatch(addSaveTransientRequestModal({ item, collection, closeAfterSave: true }));
+              setShowConfirmClose(false);
+              return;
+            }
+
             const useFileSave = collection.fileMode || item.type === 'js';
             let savePromise;
 
             if (useFileSave) {
               savePromise = dispatch(saveFile(item?.draft?.raw ?? item?.raw, item.uid, collection.uid));
-            } else if (isItemTransientRequest(item)) {
-              dispatch(addSaveTransientRequestModal({ item, collection, closeAfterSave: true }));
-              setShowConfirmClose(false);
-              return;
             } else {
               savePromise = dispatch(saveRequest(item.uid, collection.uid));
             }
@@ -615,6 +625,7 @@ const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUi
       {newRequestModal}
       <div
         ref={tabLabelRef}
+        data-testid="request-tab-label"
         className={`flex items-baseline tab-label ${tab.preview ? 'italic' : ''}`}
         onContextMenu={handleRightClick}
         onDoubleClick={() => dispatch(makeTabPermanent({ uid: tab.uid }))}
@@ -638,7 +649,7 @@ const RequestTab = ({ tab, collection, tabIndex, collectionRequestTabs, folderUi
             {method}
           </span>
         )}
-        <span ref={tabNameRef} className="ml-1 tab-name" title={item.name}>
+        <span ref={tabNameRef} data-testid="request-tab-name" className="ml-1 tab-name" title={item.name}>
           {item.name}
         </span>
         <RequestTabMenu
@@ -684,7 +695,7 @@ function RequestTabMenu({ menuDropdownRef, tabLabelRef, collectionRequestTabs, t
   const totalTabs = collectionRequestTabs.length || 0;
   const currentTabUid = collectionRequestTabs[tabIndex]?.uid;
   const currentTabItem = findItemInCollection(collection, currentTabUid);
-  const currentTabHasChanges = useMemo(() => hasRequestChanges(currentTabItem), [currentTabItem]);
+  const isRequestTab = currentTabItem && isItemARequest(currentTabItem);
 
   const hasLeftTabs = tabIndex !== 0;
   const hasRightTabs = totalTabs > tabIndex + 1;
@@ -780,7 +791,21 @@ function RequestTabMenu({ menuDropdownRef, tabLabelRef, collectionRequestTabs, t
     {
       id: 'clone-request',
       label: 'Clone Request',
-      onClick: () => setShowCloneRequestModal(true)
+      onClick: () => setShowCloneRequestModal(true),
+      disabled: !currentTabItem || Boolean(currentTabItem.isTransient)
+    },
+    {
+      id: 'duplicate-tab',
+      label: 'Duplicate Tab',
+      onClick: () => {
+        if (!isRequestTab) {
+          return;
+        }
+        dispatch(duplicateRequestAsTransient(currentTabItem.uid, collection.uid)).catch((err) => {
+          toast.error(formatIpcError(err) || 'Failed to duplicate request');
+        });
+      },
+      disabled: !isRequestTab || Boolean(currentTabItem.loading || currentTabItem.partial)
     },
     {
       id: 'revert-changes',
@@ -821,7 +846,7 @@ function RequestTabMenu({ menuDropdownRef, tabLabelRef, collectionRequestTabs, t
       label: 'Close All',
       onClick: handleCloseAllTabs
     }
-  ], [currentTabUid, currentTabItem, hasOtherTabs, hasLeftTabs, hasRightTabs, collection, collectionRequestTabs, tabIndex, dispatch]);
+  ], [currentTabUid, currentTabItem, isRequestTab, hasOtherTabs, hasLeftTabs, hasRightTabs, collection, collectionRequestTabs, tabIndex, dispatch]);
 
   const menuDropdown = (
     <MenuDropdown

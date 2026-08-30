@@ -81,6 +81,7 @@ const GlobalSearchModal = ({ isOpen, onClose }) => {
       // Search collection items
       const flattenedItems = flattenItems(collection.items);
       flattenedItems.forEach((item) => {
+        if (item.isTransient) return;
         const itemPath = getItemPath(item, collection, findParentItemInCollection);
         const itemPathLower = itemPath.toLowerCase();
 

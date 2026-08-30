@@ -4,6 +4,12 @@ import { buildCommonLocators } from '../page/locators';
 export const buildRequestLocators = (page: Page) => ({
   urlInput: () => page.getByTestId('request-url').locator('.CodeMirror'),
   urlLine: () => page.getByTestId('request-url').locator('.CodeMirror-line'),
+  activeUrlEditor: () => page.locator([
+    '[data-testid="request-url"] .CodeMirror:visible',
+    '[data-testid="grpc-query-url-container"] .CodeMirror:visible',
+    '.input-container:has([data-testid="ws-connect-button"]) .CodeMirror:visible',
+    '.input-container:has([data-testid="ws-disconnect-button"]) .CodeMirror:visible'
+  ].join(', ')).first(),
   sendButton: () => page.getByTestId('send-arrow-icon'),
   methodDropdown: () => page.getByTestId('request-method-selector'),
   newRequestUrl: () => page.locator('#new-request-url .CodeMirror'),
@@ -14,6 +20,7 @@ export const buildRequestLocators = (page: Page) => ({
   bodyModeLabel: () => page.getByTestId('request-body-mode-label'),
   exampleBodyModeLabel: () => page.getByTestId('example-body-mode-label'),
   bodyEditor: () => page.getByTestId('request-body-editor'),
+  graphqlQueryEditor: () => page.getByLabel('Query Editor'),
   // File / Binary body table + the rendered file name(s).
   fileBodyTable: () => page.getByTestId('file-body-table'),
   fileBodyName: () => page.getByTestId('file-body-table').locator('.file-name'),
@@ -29,7 +36,9 @@ export const buildRequestLocators = (page: Page) => ({
     const selector = state ? `.cm-variable-${state}` : '.cm-variable-valid, .cm-variable-invalid';
     return row.locator('.CodeMirror').nth(1).locator(selector).filter({ hasText: name }).first();
   },
-  pane: () => page.getByTestId('request-pane')
+  pane: () => page.getByTestId('request-pane'),
+  paneContaining: (text: string) =>
+    page.getByTestId('request-pane').filter({ hasText: text })
 });
 
 // Request-type radios in the New Request dialog. `from-curl` is the odd one out —

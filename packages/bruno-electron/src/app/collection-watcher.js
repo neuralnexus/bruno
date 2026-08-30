@@ -19,7 +19,7 @@ const {
 
 const { uuid } = require('../utils/common');
 const { parseValueByDataType } = require('@usebruno/common/utils');
-const { getRequestUid } = require('../cache/requestUids');
+const { getRequestUid, deleteRequestUidsUnderPath } = require('../cache/requestUids');
 const { decryptStringSafe } = require('../utils/encryption');
 const { setBrunoConfig, getBrunoConfig } = require('../store/bruno-config');
 const EnvironmentSecretsStore = require('../store/env-secrets');
@@ -28,14 +28,23 @@ const { parseFileMeta, hydrateRequestWithUuid } = require('../utils/collection')
 const { parseLargeRequestWithRedaction } = require('../utils/parse');
 const { transformBrunoConfigAfterRead } = require('../utils/transformBrunoConfig');
 const dotEnvWatcher = require('./dotenv-watcher');
+const { removeTransientDirectory } = require('../services/transient-storage');
+const { WatcherGeneration } = require('../services/watcher-generation');
 
 const MAX_FILE_SIZE = 2.5 * 1024 * 1024;
 
 const environmentSecretsStore = new EnvironmentSecretsStore();
 
+const isGenerationActive = (generation) => !generation || generation.isActive();
+const sendIfActive = (generation, win, channel, ...args) => {
+  if (!isGenerationActive(generation)) return;
+  win.webContents.send(channel, ...args);
+};
+
 // registered collections stage parsed data into the git-lite snapshot (no-op otherwise)
 const fileIndexByCollection = new Map();
-const stageToCache = (collectionPath, pathname, data) => {
+const stageToCache = (collectionPath, pathname, data, generation) => {
+  if (!isGenerationActive(generation)) return;
   const index = fileIndexByCollection.get(collectionPath);
   if (!index) return;
   try {
@@ -44,13 +53,24 @@ const stageToCache = (collectionPath, pathname, data) => {
     console.error('[collection-watcher] cache stage failed for', pathname, err);
   }
 };
-const unstageFromCache = (collectionPath, pathname) => {
+const unstageFromCache = (collectionPath, pathname, generation) => {
+  if (!isGenerationActive(generation)) return;
   const index = fileIndexByCollection.get(collectionPath);
   if (!index) return;
   try {
     index.unstagePath(collectionPath, pathname);
   } catch (err) {
     console.error('[collection-watcher] cache unstage failed for', pathname, err);
+  }
+};
+const unstageSubtreeFromCache = (collectionPath, pathname, generation) => {
+  if (!isGenerationActive(generation)) return;
+  const index = fileIndexByCollection.get(collectionPath);
+  if (!index) return;
+  try {
+    index.unstageSubtree(collectionPath, pathname);
+  } catch (err) {
+    console.error('[collection-watcher] cache subtree unstage failed for', pathname, err);
   }
 };
 
@@ -113,7 +133,8 @@ const hydrateCollectionRootWithUuid = (collectionRoot) => {
   return collectionRoot;
 };
 
-const addEnvironmentFile = async (win, pathname, collectionUid, collectionPath) => {
+const addEnvironmentFile = async (win, pathname, collectionUid, collectionPath, generation) => {
+  if (!isGenerationActive(generation)) return;
   try {
     const basename = path.basename(pathname);
     const file = {
@@ -128,7 +149,8 @@ const addEnvironmentFile = async (win, pathname, collectionUid, collectionPath) 
     const content = fs.readFileSync(pathname, 'utf8');
 
     file.data = await parseEnvironment(content, { format });
-    stageToCache(collectionPath, pathname, file.data);
+    if (!isGenerationActive(generation)) return;
+    stageToCache(collectionPath, pathname, file.data, generation);
 
     // Extract name by removing the extension
     const ext = path.extname(basename);
@@ -149,13 +171,14 @@ const addEnvironmentFile = async (win, pathname, collectionUid, collectionPath) 
       });
     }
 
-    win.webContents.send('main:collection-tree-updated', 'addEnvironmentFile', file);
+    sendIfActive(generation, win, 'main:collection-tree-updated', 'addEnvironmentFile', file);
   } catch (err) {
     console.error('Error processing environment file: ', err);
   }
 };
 
-const changeEnvironmentFile = async (win, pathname, collectionUid, collectionPath) => {
+const changeEnvironmentFile = async (win, pathname, collectionUid, collectionPath, generation) => {
+  if (!isGenerationActive(generation)) return;
   try {
     const basename = path.basename(pathname);
     const file = {
@@ -170,7 +193,8 @@ const changeEnvironmentFile = async (win, pathname, collectionUid, collectionPat
     const content = fs.readFileSync(pathname, 'utf8');
 
     file.data = await parseEnvironment(content, { format });
-    stageToCache(collectionPath, pathname, file.data);
+    if (!isGenerationActive(generation)) return;
+    stageToCache(collectionPath, pathname, file.data, generation);
 
     // Extract name by removing the extension
     const ext = path.extname(basename);
@@ -193,13 +217,14 @@ const changeEnvironmentFile = async (win, pathname, collectionUid, collectionPat
     // we are reusing the addEnvironmentFile event itself
     // this is because the uid of the pathname remains the same
     // and the collection tree will be able to update the existing environment
-    win.webContents.send('main:collection-tree-updated', 'addEnvironmentFile', file);
+    sendIfActive(generation, win, 'main:collection-tree-updated', 'addEnvironmentFile', file);
   } catch (err) {
     console.error(err);
   }
 };
 
-const unlinkEnvironmentFile = async (win, pathname, collectionUid) => {
+const unlinkEnvironmentFile = async (win, pathname, collectionUid, generation) => {
+  if (!isGenerationActive(generation)) return;
   try {
     const file = {
       meta: {
@@ -213,23 +238,25 @@ const unlinkEnvironmentFile = async (win, pathname, collectionUid) => {
       }
     };
 
-    win.webContents.send('main:collection-tree-updated', 'unlinkEnvironmentFile', file);
+    sendIfActive(generation, win, 'main:collection-tree-updated', 'unlinkEnvironmentFile', file);
   } catch (err) {
     console.error(err);
   }
 };
 
-const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread, watcher) => {
+const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread, watcher, generation) => {
+  if (!isGenerationActive(generation)) return;
   console.log(`watcher add: ${pathname}`);
 
   if (isBrunoConfigFile(pathname, collectionPath)) {
     try {
       const content = fs.readFileSync(pathname, 'utf8');
       let brunoConfig = JSON.parse(content);
-      stageToCache(collectionPath, pathname, brunoConfig);
+      stageToCache(collectionPath, pathname, brunoConfig, generation);
 
       // Transform the config to add exists metadata for protobuf files and import paths
       brunoConfig = await transformBrunoConfigAfterRead(brunoConfig, collectionPath);
+      if (!isGenerationActive(generation)) return;
 
       setBrunoConfig(collectionUid, brunoConfig);
 
@@ -238,14 +265,14 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
         brunoConfig: brunoConfig
       };
 
-      win.webContents.send('main:bruno-config-update', payload);
+      sendIfActive(generation, win, 'main:bruno-config-update', payload);
     } catch (err) {
       console.error(err);
     }
   }
 
   if (isEnvironmentsFolder(pathname, collectionPath)) {
-    return addEnvironmentFile(win, pathname, collectionUid, collectionPath);
+    return addEnvironmentFile(win, pathname, collectionUid, collectionPath, generation);
   }
 
   if (isCollectionRootFile(pathname, collectionPath)) {
@@ -262,6 +289,7 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
     try {
       const content = fs.readFileSync(pathname, 'utf8');
       const parsed = await parseCollection(content, { format });
+      if (!isGenerationActive(generation)) return;
 
       let collectionRoot, brunoConfig;
       if (format === 'yml') {
@@ -274,15 +302,16 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
 
       file.data = collectionRoot;
       // cache the full parse result (collectionRoot + brunoConfig for yml)
-      stageToCache(collectionPath, pathname, parsed);
+      stageToCache(collectionPath, pathname, parsed, generation);
 
       hydrateCollectionRootWithUuid(file.data);
-      win.webContents.send('main:collection-tree-updated', 'addFile', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
 
       // in yml format, opencollection.yml also contains the bruno config
       if (format === 'yml') {
         // Transform the config to add exists metadata for protobuf files and import paths
         brunoConfig = await transformBrunoConfigAfterRead(brunoConfig, collectionPath);
+        if (!isGenerationActive(generation)) return;
 
         setBrunoConfig(collectionUid, brunoConfig);
 
@@ -291,7 +320,7 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
           brunoConfig: brunoConfig
         };
 
-        win.webContents.send('main:bruno-config-update', payload);
+        sendIfActive(generation, win, 'main:bruno-config-update', payload);
       }
     } catch (err) {
       console.error(err);
@@ -314,10 +343,11 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
       const format = getCollectionFormat(collectionPath);
       const content = fs.readFileSync(pathname, 'utf8');
       file.data = await parseFolder(content, { format });
-      stageToCache(collectionPath, pathname, file.data);
+      if (!isGenerationActive(generation)) return;
+      stageToCache(collectionPath, pathname, file.data, generation);
 
       hydrateCollectionRootWithUuid(file.data);
-      win.webContents.send('main:collection-tree-updated', 'addFile', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
       return;
     } catch (err) {
       console.error(err);
@@ -327,7 +357,7 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
 
   const format = getCollectionFormat(collectionPath);
   if (hasRequestExtension(pathname, format)) {
-    watcher.addFileToProcessing(collectionUid, pathname);
+    watcher.addFileToProcessing(collectionUid, pathname, generation);
 
     const file = {
       meta: {
@@ -344,14 +374,16 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
     if (!useWorkerThread) {
       try {
         file.data = await parseRequest(content, { format });
-        stageToCache(collectionPath, pathname, file.data);
+        if (!isGenerationActive(generation)) return;
+        stageToCache(collectionPath, pathname, file.data, generation);
         file.partial = false;
         file.loading = false;
         file.size = sizeInMB(fileStats?.size);
         file.data.raw = content;
         hydrateRequestWithUuid(file.data, pathname);
-        win.webContents.send('main:collection-tree-updated', 'addFile', file);
+        sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
       } catch (error) {
+        if (!isGenerationActive(generation)) return;
         file.data = {
           name: path.basename(pathname),
           type: 'http-request'
@@ -364,9 +396,9 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
         file.size = sizeInMB(fileStats?.size);
         file.data.raw = content;
         hydrateRequestWithUuid(file.data, pathname);
-        win.webContents.send('main:collection-tree-updated', 'addFile', file);
+        sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
       } finally {
-        watcher.markFileAsProcessed(win, collectionUid, pathname);
+        watcher.markFileAsProcessed(win, collectionUid, pathname, generation);
       }
       return;
     }
@@ -385,7 +417,7 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
       file.loading = false;
       file.size = sizeInMB(fileStats?.size);
       hydrateRequestWithUuid(file.data, pathname);
-      win.webContents.send('main:collection-tree-updated', 'addFile', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
 
       if (fileStats.size < MAX_FILE_SIZE) {
         // This is to update the loading indicator in the UI
@@ -393,21 +425,23 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
         file.partial = false;
         file.loading = true;
         hydrateRequestWithUuid(file.data, pathname);
-        win.webContents.send('main:collection-tree-updated', 'addFile', file);
+        sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
 
         // This is to update the file info in the UI
         file.data = await parseRequestViaWorker(content, {
           format,
           filename: pathname
         });
-        stageToCache(collectionPath, pathname, file.data);
+        if (!isGenerationActive(generation)) return;
+        stageToCache(collectionPath, pathname, file.data, generation);
         file.partial = false;
         file.loading = false;
         file.data.raw = content;
         hydrateRequestWithUuid(file.data, pathname);
-        win.webContents.send('main:collection-tree-updated', 'addFile', file);
+        sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
       }
     } catch (error) {
+      if (!isGenerationActive(generation)) return;
       file.data = {
         name: path.basename(pathname),
         type: 'http-request'
@@ -420,14 +454,15 @@ const add = async (win, pathname, collectionUid, collectionPath, useWorkerThread
       file.size = sizeInMB(fileStats?.size);
       file.data.raw = content;
       hydrateRequestWithUuid(file.data, pathname);
-      win.webContents.send('main:collection-tree-updated', 'addFile', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'addFile', file);
     } finally {
-      watcher.markFileAsProcessed(win, collectionUid, pathname);
+      watcher.markFileAsProcessed(win, collectionUid, pathname, generation);
     }
   }
 };
 
-const addDirectory = async (win, pathname, collectionUid, collectionPath) => {
+const addDirectory = async (win, pathname, collectionUid, collectionPath, generation) => {
+  if (!isGenerationActive(generation)) return;
   const envDirectory = path.join(collectionPath, 'environments');
 
   if (path.normalize(pathname) === path.normalize(envDirectory)) {
@@ -444,6 +479,7 @@ const addDirectory = async (win, pathname, collectionUid, collectionPath) => {
     if (fs.existsSync(folderFilePath)) {
       const folderFileContent = fs.readFileSync(folderFilePath, 'utf8');
       const folderData = await parseFolder(folderFileContent, { format });
+      if (!isGenerationActive(generation)) return;
       name = folderData?.meta?.name || name;
       seq = folderData?.meta?.seq;
     }
@@ -451,6 +487,7 @@ const addDirectory = async (win, pathname, collectionUid, collectionPath) => {
     console.error(`Error occured while parsing folder.${format} file`);
     console.error(error);
   }
+  if (!isGenerationActive(generation)) return;
 
   const directory = {
     meta: {
@@ -462,18 +499,20 @@ const addDirectory = async (win, pathname, collectionUid, collectionPath) => {
     }
   };
 
-  win.webContents.send('main:collection-tree-updated', 'addDir', directory);
+  sendIfActive(generation, win, 'main:collection-tree-updated', 'addDir', directory);
 };
 
-const change = async (win, pathname, collectionUid, collectionPath) => {
+const change = async (win, pathname, collectionUid, collectionPath, generation) => {
+  if (!isGenerationActive(generation)) return;
   if (isBrunoConfigFile(pathname, collectionPath)) {
     try {
       const content = fs.readFileSync(pathname, 'utf8');
       let brunoConfig = JSON.parse(content);
-      stageToCache(collectionPath, pathname, brunoConfig);
+      stageToCache(collectionPath, pathname, brunoConfig, generation);
 
       // Transform the config to add file existence checks for protobuf files and import paths
       brunoConfig = await transformBrunoConfigAfterRead(brunoConfig, collectionPath);
+      if (!isGenerationActive(generation)) return;
 
       setBrunoConfig(collectionUid, brunoConfig);
 
@@ -482,7 +521,7 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
         brunoConfig: brunoConfig
       };
 
-      win.webContents.send('main:bruno-config-update', payload);
+      sendIfActive(generation, win, 'main:bruno-config-update', payload);
     } catch (err) {
       console.error(err);
     }
@@ -491,7 +530,7 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
   }
 
   if (isEnvironmentsFolder(pathname, collectionPath)) {
-    return changeEnvironmentFile(win, pathname, collectionUid, collectionPath);
+    return changeEnvironmentFile(win, pathname, collectionUid, collectionPath, generation);
   }
 
   if (isCollectionRootFile(pathname, collectionPath)) {
@@ -508,6 +547,7 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
       const content = fs.readFileSync(pathname, 'utf8');
       const format = getCollectionFormat(collectionPath);
       const parsed = await parseCollection(content, { format });
+      if (!isGenerationActive(generation)) return;
 
       let collectionRoot, brunoConfig;
       if (format === 'yml') {
@@ -520,15 +560,16 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
 
       file.data = collectionRoot;
       // cache the full parse result (collectionRoot + brunoConfig for yml)
-      stageToCache(collectionPath, pathname, parsed);
+      stageToCache(collectionPath, pathname, parsed, generation);
 
       hydrateCollectionRootWithUuid(file.data);
-      win.webContents.send('main:collection-tree-updated', 'change', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'change', file);
 
       // in yml format, opencollection.yml also contains the bruno config
       if (format === 'yml') {
         // Transform the config to add exists metadata for protobuf files and import paths
         brunoConfig = await transformBrunoConfigAfterRead(brunoConfig, collectionPath);
+        if (!isGenerationActive(generation)) return;
 
         setBrunoConfig(collectionUid, brunoConfig);
 
@@ -537,7 +578,7 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
           brunoConfig: brunoConfig
         };
 
-        win.webContents.send('main:bruno-config-update', payload);
+        sendIfActive(generation, win, 'main:bruno-config-update', payload);
       }
     } catch (err) {
       console.error(err);
@@ -560,10 +601,11 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
       const format = getCollectionFormat(collectionPath);
       const content = fs.readFileSync(pathname, 'utf8');
       file.data = await parseFolder(content, { format });
-      stageToCache(collectionPath, pathname, file.data);
+      if (!isGenerationActive(generation)) return;
+      stageToCache(collectionPath, pathname, file.data, generation);
 
       hydrateCollectionRootWithUuid(file.data);
-      win.webContents.send('main:collection-tree-updated', 'change', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'change', file);
       return;
     } catch (err) {
       console.error(err);
@@ -592,14 +634,17 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
         file.data = await parseLargeRequestWithRedaction(content, 'bru');
       } else {
         file.data = await parseRequest(content, { format });
-        stageToCache(collectionPath, pathname, file.data);
+        if (!isGenerationActive(generation)) return;
+        stageToCache(collectionPath, pathname, file.data, generation);
       }
+      if (!isGenerationActive(generation)) return;
 
       file.data.raw = content;
       file.size = sizeInMB(fileStats?.size);
       hydrateRequestWithUuid(file.data, pathname);
-      win.webContents.send('main:collection-tree-updated', 'change', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'change', file);
     } catch (err) {
+      if (!isGenerationActive(generation)) return;
       file.data = {
         name: path.basename(pathname),
         type: 'http-request'
@@ -612,22 +657,34 @@ const change = async (win, pathname, collectionUid, collectionPath) => {
       file.size = sizeInMB(fileStats?.size ?? 0);
       file.data.raw = content ?? '';
       hydrateRequestWithUuid(file.data, pathname);
-      win.webContents.send('main:collection-tree-updated', 'change', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'change', file);
     }
   }
 };
 
-const unlink = (win, pathname, collectionUid, collectionPath) => {
+const unlink = (win, pathname, collectionUid, collectionPath, generation) => {
+  if (!isGenerationActive(generation)) return;
   try {
     if (!fs.existsSync(collectionPath)) {
       return;
     }
+    if (fs.existsSync(pathname)) {
+      try {
+        // A case-only rename leaves the old spelling resolvable on case-insensitive
+        // filesystems. Process that unlink, but ignore genuinely stale events.
+        if (path.basename(fs.realpathSync.native(pathname)) === path.basename(pathname)) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
     console.log(`watcher unlink: ${pathname}`);
     // drop the file from the snapshot regardless of type (request/env/config/folder root)
-    unstageFromCache(collectionPath, pathname);
+    unstageFromCache(collectionPath, pathname, generation);
 
     if (isEnvironmentsFolder(pathname, collectionPath)) {
-      return unlinkEnvironmentFile(win, pathname, collectionUid);
+      return unlinkEnvironmentFile(win, pathname, collectionUid, generation);
     }
 
     let format;
@@ -652,17 +709,28 @@ const unlink = (win, pathname, collectionUid, collectionPath) => {
           name: basename
         }
       };
-      win.webContents.send('main:collection-tree-updated', 'unlink', file);
+      sendIfActive(generation, win, 'main:collection-tree-updated', 'unlink', file);
+      if (isGenerationActive(generation)) deleteRequestUidsUnderPath(pathname, { caseSensitive: true });
     }
   } catch (err) {
     console.error(`Error processing unlink event for: ${pathname}`, err);
   }
 };
 
-const unlinkDir = async (win, pathname, collectionUid, collectionPath) => {
+const unlinkDir = async (win, pathname, collectionUid, collectionPath, generation) => {
+  if (!isGenerationActive(generation)) return;
   try {
     if (!fs.existsSync(collectionPath)) {
       return;
+    }
+    if (fs.existsSync(pathname)) {
+      try {
+        if (path.basename(fs.realpathSync.native(pathname)) === path.basename(pathname)) {
+          return;
+        }
+      } catch {
+        return;
+      }
     }
     const envDirectory = path.join(collectionPath, 'environments');
 
@@ -684,6 +752,7 @@ const unlinkDir = async (win, pathname, collectionUid, collectionPath) => {
     if (fs.existsSync(folderFilePath)) {
       const folderFileContent = fs.readFileSync(folderFilePath, 'utf8');
       const folderData = await parseFolder(folderFileContent, { format });
+      if (!isGenerationActive(generation)) return;
       name = folderData?.meta?.name || name;
     }
 
@@ -694,15 +763,18 @@ const unlinkDir = async (win, pathname, collectionUid, collectionPath) => {
         name
       }
     };
-    win.webContents.send('main:collection-tree-updated', 'unlinkDir', directory);
+    unstageSubtreeFromCache(collectionPath, pathname, generation);
+    sendIfActive(generation, win, 'main:collection-tree-updated', 'unlinkDir', directory);
+    if (isGenerationActive(generation)) deleteRequestUidsUnderPath(pathname, { caseSensitive: true });
   } catch (err) {
     console.error(`Error processing unlinkDir event for: ${pathname}`, err);
   }
 };
 
-const onWatcherSetupComplete = (win, watchPath, collectionUid, watcher, workspacePathname = null) => {
+const onWatcherSetupComplete = (win, watchPath, collectionUid, watcher, workspacePathname = null, generation) => {
+  if (!isGenerationActive(generation)) return;
   // Mark discovery as complete
-  watcher.completeCollectionDiscovery(win, collectionUid);
+  watcher.completeCollectionDiscovery(win, collectionUid, generation);
 
   const collectionSnapshotState = snapshotManager.getCollection(watchPath, workspacePathname);
 
@@ -724,7 +796,7 @@ const onWatcherSetupComplete = (win, watchPath, collectionUid, watcher, workspac
         hasSnapshotEntry: false
       };
 
-  win.webContents.send('main:hydrate-app-with-ui-state-snapshot', hydratePayload);
+  sendIfActive(generation, win, 'main:hydrate-app-with-ui-state-snapshot', hydratePayload);
 };
 
 class CollectionWatcher {
@@ -732,6 +804,95 @@ class CollectionWatcher {
     this.watchers = {};
     this.loadingStates = {};
     this.tempDirectoryMap = {};
+    this.tempWatcherReadyPromises = {};
+    this.tempWatcherReadyRejectors = {};
+    this.tempWatchersClosing = new Set();
+    // A failed close retains its handle and mapping so the next teardown can retry;
+    // concurrent callers share one cleanup and cannot overwrite those handles.
+    this.watcherCleanupPromises = new Map();
+    this.watcherGenerations = new Map();
+    this.generationByWatcher = new Map();
+    this.closeAllPromise = null;
+  }
+
+  registerWatcherGeneration(watchPath, watcher, metadata = {}) {
+    const existing = this.generationByWatcher.get(watcher);
+    if (existing) return existing;
+
+    const generation = new WatcherGeneration({
+      watcher,
+      watchPath,
+      metadata,
+      handlerErrorLabel: 'collection-watcher'
+    });
+    let generations = this.watcherGenerations.get(watchPath);
+    if (!generations) {
+      generations = new Set();
+      this.watcherGenerations.set(watchPath, generations);
+    }
+    generations.add(generation);
+    this.generationByWatcher.set(watcher, generation);
+    return generation;
+  }
+
+  forgetWatcherGeneration(generation) {
+    const generations = this.watcherGenerations.get(generation.watchPath);
+    generations?.delete(generation);
+    if (generations?.size === 0) this.watcherGenerations.delete(generation.watchPath);
+    if (this.generationByWatcher.get(generation.watcher) === generation) {
+      this.generationByWatcher.delete(generation.watcher);
+    }
+  }
+
+  getWatcherGenerations(watchPath) {
+    const watcher = this.watchers[watchPath];
+    if (watcher) this.registerWatcherGeneration(watchPath, watcher);
+    return [...(this.watcherGenerations.get(watchPath) || [])];
+  }
+
+  async closeWatcherGeneration(generation) {
+    await generation.close();
+    this.forgetWatcherGeneration(generation);
+    if (this.watchers[generation.watchPath] === generation.watcher) {
+      delete this.watchers[generation.watchPath];
+    }
+  }
+
+  async closeWatcherGenerations(generations, message) {
+    generations.forEach((generation) => generation.stopAccepting());
+    const results = await Promise.allSettled(
+      generations.map((generation) => this.closeWatcherGeneration(generation))
+    );
+    const errors = results
+      .filter((result) => result.status === 'rejected')
+      .map((result) => result.reason);
+    if (errors.length > 0) throw new AggregateError(errors, message);
+  }
+
+  retireWatcher(watchPath, watcher) {
+    const generation = this.registerWatcherGeneration(watchPath, watcher);
+    generation.stopAccepting();
+    const close = this.closeWatcherGeneration(generation);
+    close.catch((error) => {
+      console.error(`Failed to replace watcher for ${watchPath}:`, error);
+    });
+    return close;
+  }
+
+  hasActiveGenerationForCollection(collectionUid) {
+    for (const generation of this.generationByWatcher.values()) {
+      if (generation.metadata.collectionUid === collectionUid && generation.isActive()) return true;
+    }
+    return false;
+  }
+
+  hasActiveGenerationAtPath(watchPath) {
+    return [...(this.watcherGenerations.get(watchPath) || [])]
+      .some((generation) => generation.isActive());
+  }
+
+  hasTrackedWatcherHandles() {
+    return this.generationByWatcher.size > 0 || Object.values(this.watchers).some(Boolean);
   }
 
   // Initialize loading state tracking for a collection
@@ -745,26 +906,29 @@ class CollectionWatcher {
     }
   }
 
-  startCollectionDiscovery(win, collectionUid) {
+  startCollectionDiscovery(win, collectionUid, generation) {
+    if (!isGenerationActive(generation)) return;
     this.initializeLoadingState(collectionUid);
     const state = this.loadingStates[collectionUid];
 
     state.isDiscovering = true;
     state.pendingFiles.clear();
 
-    win.webContents.send('main:collection-loading-state-updated', {
+    sendIfActive(generation, win, 'main:collection-loading-state-updated', {
       collectionUid,
       isLoading: true
     });
   }
 
-  addFileToProcessing(collectionUid, filepath) {
+  addFileToProcessing(collectionUid, filepath, generation) {
+    if (!isGenerationActive(generation)) return;
     this.initializeLoadingState(collectionUid);
     const state = this.loadingStates[collectionUid];
     state.pendingFiles.add(filepath);
   }
 
-  markFileAsProcessed(win, collectionUid, filepath) {
+  markFileAsProcessed(win, collectionUid, filepath, generation) {
+    if (!isGenerationActive(generation)) return;
     if (!this.loadingStates[collectionUid]) return;
 
     const state = this.loadingStates[collectionUid];
@@ -773,14 +937,15 @@ class CollectionWatcher {
     // If discovery is complete and no pending files, mark as not loading
     if (!state.isDiscovering && state.pendingFiles.size === 0 && state.isProcessing) {
       state.isProcessing = false;
-      win.webContents.send('main:collection-loading-state-updated', {
+      sendIfActive(generation, win, 'main:collection-loading-state-updated', {
         collectionUid,
         isLoading: false
       });
     }
   }
 
-  completeCollectionDiscovery(win, collectionUid) {
+  completeCollectionDiscovery(win, collectionUid, generation) {
+    if (!isGenerationActive(generation)) return;
     if (!this.loadingStates[collectionUid]) return;
 
     const state = this.loadingStates[collectionUid];
@@ -791,7 +956,7 @@ class CollectionWatcher {
       state.isProcessing = true;
     } else {
       // No pending files, collection is fully loaded
-      win.webContents.send('main:collection-loading-state-updated', {
+      sendIfActive(generation, win, 'main:collection-loading-state-updated', {
         collectionUid,
         isLoading: false
       });
@@ -805,7 +970,7 @@ class CollectionWatcher {
   addWatcher(win, watchPath, collectionUid, brunoConfig, forcePolling = false, useWorkerThread, options = {}) {
     const existingWatcher = this.watchers[watchPath];
     if (existingWatcher) {
-      existingWatcher.close();
+      this.retireWatcher(watchPath, existingWatcher);
     }
 
     // v2 already loaded the tree from cache; skip startup scan and stage live edits
@@ -813,10 +978,6 @@ class CollectionWatcher {
     if (fileIndex) {
       fileIndexByCollection.set(watchPath, fileIndex);
     }
-
-    this.initializeLoadingState(collectionUid);
-
-    this.startCollectionDiscovery(win, collectionUid);
 
     // Always ignore node_modules and .git, regardless of user config
     // This prevents infinite loops with symlinked directories (e.g., npm workspaces)
@@ -868,16 +1029,33 @@ class CollectionWatcher {
       depth: 20,
       disableGlobbing: true
     });
+    const generation = this.registerWatcherGeneration(watchPath, watcher, { collectionUid });
+    this.watchers[watchPath] = watcher;
+
+    this.initializeLoadingState(collectionUid);
+    this.startCollectionDiscovery(win, collectionUid, generation);
 
     let startedNewWatcher = false;
     watcher
-      .on('ready', () => onWatcherSetupComplete(win, watchPath, collectionUid, this, workspacePathname))
-      .on('add', (pathname) => add(win, pathname, collectionUid, watchPath, useWorkerThread, this))
-      .on('addDir', (pathname) => addDirectory(win, pathname, collectionUid, watchPath))
-      .on('change', (pathname) => change(win, pathname, collectionUid, watchPath))
-      .on('unlink', (pathname) => unlink(win, pathname, collectionUid, watchPath))
-      .on('unlinkDir', (pathname) => unlinkDir(win, pathname, collectionUid, watchPath))
-      .on('error', (error) => {
+      .on('ready', generation.handler(() => (
+        onWatcherSetupComplete(win, watchPath, collectionUid, this, workspacePathname, generation)
+      )))
+      .on('add', generation.handler((pathname) => (
+        add(win, pathname, collectionUid, watchPath, useWorkerThread, this, generation)
+      )))
+      .on('addDir', generation.handler((pathname) => (
+        addDirectory(win, pathname, collectionUid, watchPath, generation)
+      )))
+      .on('change', generation.handler((pathname) => (
+        change(win, pathname, collectionUid, watchPath, generation)
+      )))
+      .on('unlink', generation.handler((pathname) => (
+        unlink(win, pathname, collectionUid, watchPath, generation)
+      )))
+      .on('unlinkDir', generation.handler((pathname) => (
+        unlinkDir(win, pathname, collectionUid, watchPath, generation)
+      )))
+      .on('error', generation.handler((error) => {
         // `EMFILE` is an error code thrown when to many files are watched at the same time see: https://github.com/usebruno/bruno/issues/627
         // `ENOSPC` stands for "Error No space" but is also thrown if the file watcher limit is reached.
         // To prevent loops `!forcePolling` is checked.
@@ -885,7 +1063,7 @@ class CollectionWatcher {
           // This callback is called for every file the watcher is trying to watch. To prevent a spam of messages and
           // Multiple watcher being started `startedNewWatcher` is set to prevent this.
           startedNewWatcher = true;
-          watcher.close();
+          generation.stopAccepting();
           console.error(
             `\nCould not start watcher for ${watchPath}:`,
             'ENOSPC: System limit for number of file watchers reached!',
@@ -893,13 +1071,17 @@ class CollectionWatcher {
             'Update your system config to allow more concurrently watched files with:',
             '"echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p"'
           );
-          this.addWatcher(win, watchPath, collectionUid, brunoConfig, true, useWorkerThread, options);
+          this.closeWatcherGeneration(generation).then(() => {
+            if (!this.watchers[watchPath]) {
+              this.addWatcher(win, watchPath, collectionUid, brunoConfig, true, useWorkerThread, options);
+            }
+          }).catch((closeError) => {
+            console.error(`Failed to restart watcher for ${watchPath}:`, closeError);
+          });
         } else {
           console.error(`An error occurred in the watcher for: ${watchPath}`, error);
         }
-      });
-
-    this.watchers[watchPath] = watcher;
+      }));
 
     dotEnvWatcher.addCollectionWatcher(win, watchPath, collectionUid);
   }
@@ -909,26 +1091,65 @@ class CollectionWatcher {
   }
 
   removeWatcher(watchPath, win, collectionUid) {
-    const existingWatcher = this.watchers[watchPath];
-    if (existingWatcher) {
-      existingWatcher.close();
-    }
-    this.watchers[watchPath] = null;
-
-    fileIndexByCollection.delete(watchPath);
-
-    dotEnvWatcher.removeCollectionWatcher(watchPath);
+    const pendingCleanup = this.watcherCleanupPromises.get(watchPath);
+    if (pendingCleanup) return pendingCleanup;
 
     const tempDirectoryPath = this.tempDirectoryMap[watchPath];
-    if (tempDirectoryPath && this.watchers[tempDirectoryPath]) {
-      this.watchers[tempDirectoryPath].close();
-      delete this.watchers[tempDirectoryPath];
-      delete this.tempDirectoryMap[watchPath];
+    const collectionGenerations = this.getWatcherGenerations(watchPath);
+    const tempGenerations = tempDirectoryPath ? this.getWatcherGenerations(tempDirectoryPath) : [];
+    [...collectionGenerations, ...tempGenerations].forEach((generation) => generation.stopAccepting());
+
+    let dotEnvClose;
+    try {
+      dotEnvClose = Promise.resolve(dotEnvWatcher.removeCollectionWatcher(watchPath, collectionUid));
+    } catch (error) {
+      dotEnvClose = Promise.reject(error);
     }
 
-    if (collectionUid) {
-      this.cleanupLoadingState(collectionUid);
+    if (tempDirectoryPath) {
+      this.tempWatchersClosing.add(tempDirectoryPath);
+      this.tempWatcherReadyRejectors[tempDirectoryPath]?.(
+        new Error(`Transient watcher closed before it was ready: ${tempDirectoryPath}`)
+      );
     }
+
+    const cleanupPromise = (async () => {
+      const results = await Promise.allSettled([
+        this.closeWatcherGenerations(collectionGenerations, `Failed to close collection watchers for ${watchPath}`),
+        this.closeWatcherGenerations(tempGenerations, `Failed to close transient watchers for ${watchPath}`),
+        dotEnvClose
+      ]);
+      const errors = results
+        .filter((result) => result.status === 'rejected')
+        .map((result) => result.reason);
+      if (errors.length > 0) {
+        throw new AggregateError(errors, `Failed to close watchers for ${watchPath}`);
+      }
+
+      if (!this.hasActiveGenerationAtPath(watchPath)) fileIndexByCollection.delete(watchPath);
+      if (collectionUid && !this.hasActiveGenerationForCollection(collectionUid)) {
+        this.cleanupLoadingState(collectionUid);
+      }
+
+      if (tempDirectoryPath && !this.hasActiveGenerationAtPath(tempDirectoryPath)) {
+        delete this.tempWatcherReadyPromises[tempDirectoryPath];
+        delete this.tempWatcherReadyRejectors[tempDirectoryPath];
+        await removeTransientDirectory(tempDirectoryPath);
+        if (this.tempDirectoryMap[watchPath] === tempDirectoryPath) {
+          delete this.tempDirectoryMap[watchPath];
+        }
+      }
+    })().finally(() => {
+      if (tempDirectoryPath) this.tempWatchersClosing.delete(tempDirectoryPath);
+    });
+
+    const trackedCleanup = cleanupPromise.finally(() => {
+      if (this.watcherCleanupPromises.get(watchPath) === trackedCleanup) {
+        this.watcherCleanupPromises.delete(watchPath);
+      }
+    });
+    this.watcherCleanupPromises.set(watchPath, trackedCleanup);
+    return trackedCleanup;
   }
 
   getWatcherByItemPath(itemPath) {
@@ -937,8 +1158,10 @@ class CollectionWatcher {
     const watcherPath = paths?.find((collectionPath) => {
       const absCollectionPath = path.resolve(collectionPath);
       const absItemPath = path.resolve(itemPath);
+      const watcher = this.watchers[collectionPath];
+      const generation = this.generationByWatcher.get(watcher);
 
-      return absItemPath.startsWith(absCollectionPath);
+      return (!generation || generation.isActive()) && absItemPath.startsWith(absCollectionPath);
     });
 
     return watcherPath ? this.watchers[watcherPath] : null;
@@ -974,8 +1197,8 @@ class CollectionWatcher {
   // Add watcher for transient directory
   // The tempDirectoryPath is stored in this.tempDirectoryMap[collectionPath] so removeWatcher can clean it up
   addTempDirectoryWatcher(win, tempDirectoryPath, collectionUid, collectionPath) {
-    if (this.watchers[tempDirectoryPath]) {
-      this.watchers[tempDirectoryPath].close();
+    if (this.tempWatcherReadyPromises[tempDirectoryPath]) {
+      return this.tempWatcherReadyPromises[tempDirectoryPath];
     }
 
     // Store the mapping from collectionPath to tempDirectoryPath for cleanup in removeWatcher
@@ -1000,9 +1223,16 @@ class CollectionWatcher {
       depth: 1, // Only watch the temp directory itself, not subdirectories
       disableGlobbing: true
     });
+    const generation = this.registerWatcherGeneration(tempDirectoryPath, watcher, {
+      collectionUid,
+      collectionPath,
+      transient: true
+    });
+    this.watchers[tempDirectoryPath] = watcher;
 
     // Wrapper function to handle temp directory files
     const addTempFile = async (pathname) => {
+      if (!isGenerationActive(generation)) return;
       // Skip metadata.json
       if (path.basename(pathname) === 'metadata.json') {
         return;
@@ -1022,10 +1252,11 @@ class CollectionWatcher {
       if (hasRequestExtension(pathname, format)) {
         // Call the regular add function with the actual collection path
         // This will hydrate and send the file to the renderer
-        await add(win, pathname, collectionUid, actualCollectionPath, false, this);
+        await add(win, pathname, collectionUid, actualCollectionPath, false, this, generation);
       }
     };
     const unlinkTempFile = async (pathname) => {
+      if (!isGenerationActive(generation)) return;
       // Skip metadata.json
       if (path.basename(pathname) === 'metadata.json') {
         return;
@@ -1044,39 +1275,143 @@ class CollectionWatcher {
       // Only process request files
       if (hasRequestExtension(pathname, format)) {
         // Call the regular unlink function with the actual collection path
-        await unlink(win, pathname, collectionUid, actualCollectionPath);
+        await unlink(win, pathname, collectionUid, actualCollectionPath, generation);
       }
     };
 
     watcher
-      .on('add', (pathname) => addTempFile(pathname))
-      .on('unlink', (pathname) => unlinkTempFile(pathname))
-      .on('error', (error) => {
-        console.error(`An error occurred in the temp directory watcher for: ${tempDirectoryPath}`, error);
-      });
+      .on('add', generation.handler(addTempFile))
+      .on('unlink', generation.handler(unlinkTempFile));
 
-    this.watchers[tempDirectoryPath] = watcher;
+    let rejectReady;
+    const readyPromise = new Promise((resolve, reject) => {
+      rejectReady = reject;
+      let ready = false;
+      watcher.once('ready', generation.handler(() => {
+        ready = true;
+        delete this.tempWatcherReadyRejectors[tempDirectoryPath];
+        resolve();
+      }));
+      watcher.on('error', generation.handler((error) => {
+        console.error(`An error occurred in the temp directory watcher for: ${tempDirectoryPath}`, error);
+        if (!ready) {
+          reject(error);
+        }
+      }));
+    }).catch(async (error) => {
+      if (this.tempWatchersClosing.has(tempDirectoryPath)) {
+        throw error;
+      }
+      try {
+        await this.closeWatcherGeneration(generation);
+      } catch (closeError) {
+        throw new AggregateError([error, closeError], `Failed to close transient watcher for ${tempDirectoryPath}`);
+      }
+      delete this.tempWatcherReadyPromises[tempDirectoryPath];
+      delete this.tempWatcherReadyRejectors[tempDirectoryPath];
+      if (this.tempDirectoryMap[collectionPath] === tempDirectoryPath
+        && !this.tempWatchersClosing.has(tempDirectoryPath)) {
+        await this.removeWatcher(collectionPath, win, collectionUid);
+      }
+      throw error;
+    });
+
+    this.tempWatcherReadyRejectors[tempDirectoryPath] = rejectReady;
+    this.tempWatcherReadyPromises[tempDirectoryPath] = readyPromise;
+    return readyPromise;
   }
 
   getAllWatcherPaths() {
-    return Object.entries(this.watchers)
-      .filter(([path, watcher]) => !!watcher)
-      .map(([path, _watcher]) => path);
+    return [...new Set([
+      ...Object.entries(this.watchers)
+        .filter(([, watcher]) => Boolean(watcher))
+        .map(([watchPath]) => watchPath),
+      ...this.watcherGenerations.keys()
+    ])];
   }
 
   closeAllWatchers() {
-    const pending = [];
-    for (const [watchPath, watcher] of Object.entries(this.watchers)) {
+    if (this.closeAllPromise) return this.closeAllPromise;
+
+    let closingTransientPaths = [];
+    const attempt = (async () => {
+      const transientEntries = Object.entries(this.tempDirectoryMap);
+      closingTransientPaths = transientEntries.map(([, tempDirectoryPath]) => tempDirectoryPath);
+      for (const [, tempDirectoryPath] of transientEntries) {
+        this.tempWatchersClosing.add(tempDirectoryPath);
+      }
+      for (const [tempDirectoryPath, rejectReady] of Object.entries(this.tempWatcherReadyRejectors)) {
+        rejectReady(new Error(`Transient watcher closed before it was ready: ${tempDirectoryPath}`));
+      }
+
+      for (const [watchPath, watcher] of Object.entries(this.watchers)) {
+        if (watcher) this.registerWatcherGeneration(watchPath, watcher);
+      }
+      const generations = [...this.generationByWatcher.values()];
+      generations.forEach((generation) => generation.stopAccepting());
+
+      let dotEnvClose;
       try {
-        const result = watcher?.close();
-        if (result && typeof result.then === 'function') pending.push(result);
-      } catch (err) {}
-    }
-    this.watchers = {};
-    return Promise.allSettled(pending);
+        dotEnvClose = Promise.resolve(dotEnvWatcher.closeAll());
+      } catch (error) {
+        dotEnvClose = Promise.reject(error);
+      }
+      const closeResults = await Promise.allSettled([
+        ...this.watcherCleanupPromises.values(),
+        ...generations.map((generation) => this.closeWatcherGeneration(generation)),
+        dotEnvClose
+      ]);
+      const errors = closeResults
+        .filter((result) => result.status === 'rejected')
+        .map((result) => result.reason);
+
+      if (this.hasTrackedWatcherHandles()) {
+        errors.push(new Error(`Watcher handles remain: ${this.getAllWatcherPaths().join(', ')}`));
+      }
+      if (errors.length > 0) {
+        throw new AggregateError(errors, 'Failed to close all collection watchers');
+      }
+
+      this.watchers = {};
+      fileIndexByCollection.clear();
+      this.loadingStates = {};
+      this.tempWatcherReadyPromises = {};
+      this.tempWatcherReadyRejectors = {};
+
+      const rootResults = await Promise.allSettled(
+        transientEntries.map(async ([collectionPath, tempDirectoryPath]) => {
+          await removeTransientDirectory(tempDirectoryPath);
+          if (this.tempDirectoryMap[collectionPath] === tempDirectoryPath) {
+            delete this.tempDirectoryMap[collectionPath];
+          }
+        })
+      );
+      const rootErrors = rootResults
+        .filter((result) => result.status === 'rejected')
+        .map((result) => result.reason);
+      if (rootErrors.length > 0) {
+        throw new AggregateError(rootErrors, 'Failed to remove transient watcher roots');
+      }
+    })().finally(() => {
+      for (const tempDirectoryPath of closingTransientPaths) {
+        this.tempWatchersClosing.delete(tempDirectoryPath);
+      }
+    });
+
+    this.closeAllPromise = attempt;
+    attempt.then(
+      () => {
+        if (this.closeAllPromise === attempt) this.closeAllPromise = null;
+      },
+      () => {
+        if (this.closeAllPromise === attempt) this.closeAllPromise = null;
+      }
+    );
+    return attempt;
   }
 }
 
 const collectionWatcher = new CollectionWatcher();
 
 module.exports = collectionWatcher;
+module.exports.CollectionWatcher = CollectionWatcher;

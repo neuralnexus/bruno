@@ -1,20 +1,88 @@
-import { useState, useMemo } from 'react';
-import { useDispatch } from 'react-redux';
+import { useState, useMemo, useLayoutEffect, useRef } from 'react';
+import { useDispatch, useSelector, useStore } from 'react-redux';
 import toast from 'react-hot-toast';
-import { clearCollectionUpdate } from 'providers/ReduxStore/slices/openapi-sync';
+import { clearCollectionUpdate, selectOpenAPISyncScopeKey } from 'providers/ReduxStore/slices/openapi-sync';
 import { formatIpcError } from 'utils/common/error';
+import { normalizePath } from 'utils/common/path';
+import { getActiveWorkspaceContext } from 'utils/network';
+import useScopeGeneration from './useScopeGeneration/index';
 
 const useSyncFlow = ({
   collection, specDrift, remoteDrift, collectionDrift,
   setError, checkForUpdates
 }) => {
   const dispatch = useDispatch();
+  const store = useStore();
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collection.uid));
+  const scopeIdentity = `${scopeKey || ''}::${normalizePath(collection.pathname || '')}`;
+  const { captureScopeGeneration, isScopeGenerationCurrent } = useScopeGeneration(scopeIdentity);
+  const syncGenerationRef = useRef(0);
 
   const [pendingSyncMode, setPendingSyncMode] = useState(null);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
 
+  useLayoutEffect(() => {
+    syncGenerationRef.current += 1;
+    setPendingSyncMode(null);
+    setShowConfirmModal(false);
+    setIsSyncing(false);
+    return () => {
+      syncGenerationRef.current += 1;
+    };
+  }, [scopeIdentity]);
+
+  const captureOperation = () => {
+    const scopeGeneration = captureScopeGeneration();
+    if (scopeGeneration === null) return null;
+    let workspaceContext;
+    try {
+      workspaceContext = getActiveWorkspaceContext(store.getState());
+    } catch (_error) {
+      return null;
+    }
+    return {
+      scopeGeneration,
+      scopeKey,
+      collectionUid: collection.uid,
+      collectionPathname: collection.pathname,
+      workspaceContext,
+      operationGeneration: ++syncGenerationRef.current
+    };
+  };
+  const isOperationCurrent = (operation) => {
+    if (!operation
+      || operation.operationGeneration !== syncGenerationRef.current
+      || !isScopeGenerationCurrent(operation.scopeGeneration)) return false;
+    const state = store.getState();
+    let workspaceContext;
+    try {
+      workspaceContext = getActiveWorkspaceContext(state);
+    } catch (_error) {
+      return false;
+    }
+    const activeWorkspace = state.workspaces?.workspaces?.find(
+      (candidate) => candidate.uid === workspaceContext.workspaceUid
+    );
+    const currentCollection = state.collections?.collections?.find(
+      (candidate) => candidate.uid === operation.collectionUid && candidate.pathname
+        && normalizePath(candidate.pathname) === normalizePath(operation.collectionPathname)
+    );
+    const collectionBelongsToWorkspace = Boolean(currentCollection && (
+      activeWorkspace?.scratchCollectionUid === currentCollection.uid
+      || activeWorkspace?.collections?.some((candidate) => candidate.path
+        && normalizePath(candidate.path) === normalizePath(currentCollection.pathname))
+    ));
+    return selectOpenAPISyncScopeKey(state, operation.collectionUid) === operation.scopeKey
+      && workspaceContext.workspaceUid === operation.workspaceContext.workspaceUid
+      && normalizePath(workspaceContext.workspacePathname || '')
+      === normalizePath(operation.workspaceContext.workspacePathname || '')
+      && collectionBelongsToWorkspace;
+  };
+
   const performSync = async (selections = { localOnlyIds: [], endpointDecisions: {} }, mode = 'sync', preserveValues = true) => {
+    const operation = captureOperation();
+    if (!isOperationCurrent(operation)) return;
     setShowConfirmModal(false);
     setIsSyncing(true);
     setError(null);
@@ -63,8 +131,8 @@ const useSyncFlow = ({
       }
 
       await ipcRenderer.invoke('renderer:apply-openapi-sync', {
-        collectionUid: collection.uid,
-        collectionPath: collection.pathname,
+        collectionUid: operation.collectionUid,
+        collectionPath: operation.collectionPathname,
         addNewRequests: mode !== 'spec-only',
         removeDeletedRequests: localOnlyIds.length > 0,
         diff: filteredDiff,
@@ -72,12 +140,14 @@ const useSyncFlow = ({
         driftedToReset,
         mode,
         endpointDecisions: decisions,
-        preserveValues
+        preserveValues,
+        workspaceContext: operation.workspaceContext
       });
+      if (!isOperationCurrent(operation)) return;
 
       setPendingSyncMode(null);
 
-      dispatch(clearCollectionUpdate({ collectionUid: collection.uid }));
+      dispatch(clearCollectionUpdate({ scopeKey: operation.scopeKey }));
       toast.success(
         mode === 'spec-only' ? 'Spec updated successfully'
           : mode === 'reset' ? 'Collection reset to spec successfully'
@@ -86,27 +156,31 @@ const useSyncFlow = ({
 
       // Re-check to show "up to date" state
       await checkForUpdates();
+      if (!isOperationCurrent(operation)) return;
     } catch (err) {
+      if (!isOperationCurrent(operation)) return;
       console.error('Error syncing collection:', err);
       setError(formatIpcError(err) || 'Failed to sync collection');
     } finally {
-      setIsSyncing(false);
+      if (isOperationCurrent(operation)) setIsSyncing(false);
     }
   };
 
   const handleSyncNow = () => {
-    if (!remoteDrift) return;
+    if (captureScopeGeneration() === null || !remoteDrift) return;
     setPendingSyncMode('sync');
     setShowConfirmModal(true);
   };
 
   const handleApplySync = (selections) => {
+    if (captureScopeGeneration() === null) return;
     const mode = pendingSyncMode || 'sync';
     setPendingSyncMode(null);
     performSync(selections, mode, selections?.preserveValues ?? true);
   };
 
   const cancelConfirmModal = () => {
+    if (captureScopeGeneration() === null) return;
     setShowConfirmModal(false);
     setPendingSyncMode(null);
   };

@@ -3,7 +3,7 @@ import xmlFormat from 'xml-formatter';
 import { JSONPath } from 'jsonpath-plus';
 import fastJsonFormat from 'fast-json-format';
 import { format, applyEdits } from 'jsonc-parser';
-import { patternHasher } from '@usebruno/common/utils';
+import { generateCollectionUid, patternHasher } from '@usebruno/common/utils';
 import prettierFormat from 'prettier/standalone';
 import parserBabel from 'prettier/parser-babel';
 
@@ -189,6 +189,8 @@ export const generateUidBasedOnHash = (str) => {
 
   return `${hash}`.padEnd(21, '0');
 };
+
+export { generateCollectionUid };
 
 export const stringifyIfNot = (v) => typeof v === 'string' ? v : String(v);
 

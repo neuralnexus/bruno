@@ -187,6 +187,18 @@ class FileIndex {
     this.stage(root, { op: 'remove', relativePath });
   }
 
+  unstageSubtree(collectionPath, absolutePath) {
+    const root = normalize(collectionPath);
+    const relativeRoot = path.relative(root, normalize(absolutePath));
+    if (relativeRoot.startsWith('..') || path.isAbsolute(relativeRoot)) return;
+
+    for (const relativePath of this.#loadStored(root).keys()) {
+      if (relativePath === relativeRoot || relativePath.startsWith(relativeRoot + path.sep)) {
+        this.stage(root, { op: 'remove', relativePath });
+      }
+    }
+  }
+
   transaction(callback) {
     return this.#db.transaction(callback);
   }

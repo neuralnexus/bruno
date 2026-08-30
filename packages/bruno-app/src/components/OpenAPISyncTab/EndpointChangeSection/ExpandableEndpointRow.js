@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useDispatch, useSelector, useStore } from 'react-redux';
 import {
   IconChevronRight,
   IconChevronDown,
@@ -7,95 +7,101 @@ import {
   IconX,
   IconLoader2
 } from '@tabler/icons';
-import { toggleRowExpanded } from 'providers/ReduxStore/slices/openapi-sync';
+import { selectOpenAPISyncScopeKey, toggleRowExpanded } from 'providers/ReduxStore/slices/openapi-sync';
 import MethodBadge from 'ui/MethodBadge';
 import { formatIpcError } from 'utils/common/error';
 import StatusBadge from 'ui/StatusBadge';
 import Help from 'components/Help';
 import EndpointVisualDiff from './EndpointVisualDiff';
+import { normalizePath } from 'utils/common/path';
+import { getActiveWorkspaceContext } from 'utils/network';
+import useScopeGeneration from '../hooks/useScopeGeneration/index';
 
 // Expandable row - can be used with or without decision buttons
 const ExpandableEndpointRow = ({ endpoint, decision, onDecisionChange, collectionPath, newSpec, showDecisions = true, decisionLabels, diffLeftLabel, diffRightLabel, swapDiffSides, collectionUid, actions, preserveValues = true }) => {
   const dispatch = useDispatch();
+  const store = useStore();
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collectionUid));
   const rowKey = endpoint.id || `${endpoint.method}-${endpoint.path}`;
   const isExpanded = useSelector((state) => {
-    return state.openapiSync?.tabUiState?.[collectionUid]?.expandedRows?.[rowKey] || false;
+    return state.openapiSync?.tabUiState?.[scopeKey]?.expandedRows?.[rowKey] || false;
   });
   const [isLoading, setIsLoading] = useState(false);
   const [diffData, setDiffData] = useState(null);
   const [error, setError] = useState(null);
 
-  // Monotonic id so a superseded in-flight fetch (e.g. the user flips the
-  // Preserve toggle mid-request) can't overwrite the latest result.
-  const requestIdRef = useRef(0);
+  const scopeIdentity = `${scopeKey || ''}::${normalizePath(collectionPath || '')}::${rowKey}`;
+  const { captureScopeGeneration, isScopeGenerationCurrent } = useScopeGeneration(scopeIdentity);
+  const requestGenerationRef = useRef(0);
+
+  useLayoutEffect(() => {
+    requestGenerationRef.current += 1;
+    setIsLoading(false);
+    setDiffData(null);
+    setError(null);
+    return () => {
+      requestGenerationRef.current += 1;
+    };
+  }, [scopeIdentity]);
 
   const loadDiffData = useCallback(async () => {
-    // No internal diffData guard: both callers (the expand effect and handleToggle)
-    // already gate on !diffData. Guarding here would capture a stale diffData from
-    // the render that recreated this callback and silently skip the toggle re-fetch.
-    const requestId = ++requestIdRef.current;
+    const scopeGeneration = captureScopeGeneration();
+    if (scopeGeneration === null) return;
+    let workspaceContext;
+    try {
+      workspaceContext = getActiveWorkspaceContext(store.getState());
+    } catch (_error) {
+      return;
+    }
+    const requestGeneration = ++requestGenerationRef.current;
+    const isRequestCurrent = () => requestGeneration === requestGenerationRef.current
+      && isScopeGenerationCurrent(scopeGeneration);
     setIsLoading(true);
     setError(null);
 
     try {
       const { ipcRenderer } = window;
       const result = await ipcRenderer.invoke('renderer:get-endpoint-diff-data', {
+        collectionUid,
         collectionPath,
         endpointId: endpoint.id,
         newSpec,
-        preserveValues
+        preserveValues,
+        workspaceContext
       });
 
-      if (requestId !== requestIdRef.current) return; // superseded by a newer fetch
+      if (!isRequestCurrent()) return;
       if (result.error) {
         setError(result.error);
       } else {
         setDiffData(result);
       }
     } catch (err) {
-      if (requestId !== requestIdRef.current) return;
+      if (!isRequestCurrent()) return;
       setError(formatIpcError(err) || 'Failed to load diff data');
     } finally {
-      if (requestId === requestIdRef.current) setIsLoading(false);
+      if (isRequestCurrent()) setIsLoading(false);
     }
-  }, [collectionPath, endpoint.id, newSpec, preserveValues]);
+  }, [captureScopeGeneration, collectionPath, collectionUid, endpoint.id, isScopeGenerationCurrent, newSpec, preserveValues, store]);
 
-  // Re-fetch the preview when the preserve toggle changes — the EXPECTED column
-  // depends on it. Expanded rows re-fetch in place (the old diff stays visible
-  // and swaps when the new one arrives, so the row never blanks). Collapsed rows
-  // just drop their cache so the next expand fetches fresh — invisible to the user.
-  const didMountPreserve = useRef(false);
-  useEffect(() => {
-    if (!didMountPreserve.current) {
-      didMountPreserve.current = true;
-      return;
-    }
-    if (isExpanded) {
-      loadDiffData(); // bumps requestId, keeps old diff until the new one lands
-    } else {
-      requestIdRef.current++; // invalidate any in-flight fetch
+  useLayoutEffect(() => {
+    if (!isExpanded) {
+      requestGenerationRef.current += 1;
       setDiffData(null);
       setError(null);
       setIsLoading(false);
     }
-    // Intentionally only re-run when the toggle flips — not on isExpanded/loadDiffData
-    // changes, which the dedicated load effect + handleToggle already cover.
-  }, [preserveValues]);
+  }, [collectionPath, endpoint.id, isExpanded, newSpec, preserveValues, scopeKey]);
 
-  // Load diff data when expanded (e.g. restored from Redux state)
   useEffect(() => {
-    if (isExpanded && !diffData && !isLoading && !error) {
+    if (isExpanded) {
       loadDiffData();
     }
-  }, [isExpanded, diffData, isLoading, loadDiffData, error]);
+  }, [isExpanded, loadDiffData]);
 
   const handleToggle = () => {
-    const willExpand = !isExpanded;
     if (collectionUid) {
-      dispatch(toggleRowExpanded({ collectionUid, rowKey }));
-    }
-    if (willExpand && !diffData && !isLoading) {
-      loadDiffData();
+      dispatch(toggleRowExpanded({ scopeKey, rowKey }));
     }
   };
 

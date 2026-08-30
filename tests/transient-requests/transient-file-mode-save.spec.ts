@@ -81,7 +81,9 @@ const defineFileModeSaveSuite = (format: CollectionFormat) => {
       });
 
       await test.step('Saved request keeps the file-mode edit', async () => {
-        await expect(locators.sidebar.request('Saved From Close X')).toBeVisible({ timeout: 10000 });
+        const savedRequest = locators.sidebar.request('Saved From Close X');
+        await expect(savedRequest).toBeVisible({ timeout: 10000 });
+        await savedRequest.click();
         await expect
           .poll(async () => locators.fileMode.editorContent().textContent(), { timeout: 10000 })
           .toContain(editedUrl);
@@ -106,7 +108,9 @@ const defineFileModeSaveSuite = (format: CollectionFormat) => {
       });
 
       await test.step('Saved request keeps the file-mode edit', async () => {
-        await expect(locators.sidebar.request('Saved From Close Shortcut')).toBeVisible({ timeout: 10000 });
+        const savedRequest = locators.sidebar.request('Saved From Close Shortcut');
+        await expect(savedRequest).toBeVisible({ timeout: 10000 });
+        await savedRequest.click();
         await expect
           .poll(async () => locators.fileMode.editorContent().textContent(), { timeout: 10000 })
           .toContain(editedUrl);
@@ -158,6 +162,31 @@ const defineFileModeSaveSuite = (format: CollectionFormat) => {
           .toContain(editedUrl);
       });
     });
+
+    test('File Mode materializes the current in-memory transient request', async ({ page }) => {
+      const structuredUrl = 'http://localhost:8081/materialized-before-file-mode';
+      await createTransientRequest(page, { requestType: 'HTTP' });
+      await fillRequestUrl(page, structuredUrl);
+
+      await switchToFileMode(page);
+
+      await expect
+        .poll(async () => locators.fileMode.editorContent().textContent(), { timeout: 10000 })
+        .toContain(structuredUrl);
+    });
+
+    if (format === 'bru') {
+      for (const requestType of ['gRPC', 'WebSocket'] as const) {
+        test(`Untouched ${requestType} request with an empty URL saves`, async ({ page }) => {
+          await createTransientRequest(page, { requestType });
+
+          await page.keyboard.press(saveShortcut);
+          await saveTransientViaModal(page, `Saved Empty ${requestType}`);
+
+          await expect(locators.sidebar.request(`Saved Empty ${requestType}`)).toBeVisible({ timeout: 10000 });
+        });
+      }
+    }
 
     test('Cmd-F search highlights matches, closes, then re-searches a new value', async ({ page }) => {
       await test.step('Create transient request, enter file mode, set known content', async () => {

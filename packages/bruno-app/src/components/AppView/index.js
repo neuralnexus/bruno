@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useCallback, useMemo } from 'react';
 import cloneDeep from 'lodash/cloneDeep';
-import { useDispatch } from 'react-redux';
-import { sendNetworkRequest } from 'utils/network/index';
+import { useDispatch, useStore } from 'react-redux';
+import { getActiveWorkspaceContext, sendNetworkRequest } from 'utils/network/index';
 import { findEnvironmentInCollection } from 'utils/collections';
 import {
   responseReceived,
@@ -147,6 +147,7 @@ const REQUEST_CTX_BOOTSTRAP = `<script>
 
 const AppView = ({ item, collection, code }) => {
   const dispatch = useDispatch();
+  const store = useStore();
   const { displayedTheme, theme, themeVariantLight, themeVariantDark } = useTheme();
   const src = useMemo(() => toDataUrl(wrapHtml(REQUEST_CTX_BOOTSTRAP, code || '')), [code]);
 
@@ -196,7 +197,8 @@ const AppView = ({ item, collection, code }) => {
           ...runtimeOverrides
         };
 
-        const result = await sendNetworkRequest(requestItem, collection, environment, mergedRuntime);
+        const workspaceContext = getActiveWorkspaceContext(store.getState());
+        const result = await sendNetworkRequest(requestItem, collection, environment, mergedRuntime, workspaceContext);
 
         // sendNetworkRequest resolves on network/request errors with `error` set —
         // surface as a guest-side promise rejection rather than a fake success.
@@ -230,7 +232,7 @@ const AppView = ({ item, collection, code }) => {
         push({ type: 'response', requestId, error: err?.message || 'Request failed' });
       }
     },
-    [item, collection, environment, dispatch]
+    [item, collection, environment, dispatch, store]
   );
 
   const handleGuestMessage = useCallback(

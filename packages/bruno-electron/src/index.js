@@ -66,12 +66,20 @@ const { cookiesStore } = require('./store/cookies');
 const SystemMonitor = require('./app/system-monitor');
 const { getIsRunningInRosetta } = require('./utils/arch');
 const { handleAppProtocolUrl, getAppProtocolUrlFromArgv } = require('./utils/deeplink');
+const {
+  cleanupCurrentSessionTransientStorage,
+  cleanupStaleTransientStorage,
+  stopTransientStorageVerifier
+} = require('./services/transient-storage');
+const { WorkspaceConfigCoordinator } = require('./services/workspace-config-coordinator');
 
 const systemMonitor = new SystemMonitor();
 const terminalManager = new TerminalManager();
 
 const workspaceWatcher = new WorkspaceWatcher();
 const apiSpecWatcher = new ApiSpecWatcher();
+const workspaceConfigCoordinator = new WorkspaceConfigCoordinator();
+let unregisterWorkspaceConfigObservation = null;
 
 // Reference: https://content-security-policy.com/
 const contentSecurityPolicy = [
@@ -91,7 +99,16 @@ const contentSecurityPolicy = [
 
 setContentSecurityPolicy(contentSecurityPolicy.join(';') + ';');
 
-const menu = Menu.buildFromTemplate(menuTemplate);
+const routeForceQuitMenuThroughApp = (template, electronApp) => template.map((item) => {
+  const safeItem = { ...item };
+  if (item.label === 'Force Quit') safeItem.click = () => electronApp.quit();
+  if (Array.isArray(item.submenu)) {
+    safeItem.submenu = routeForceQuitMenuThroughApp(item.submenu, electronApp);
+  }
+  return safeItem;
+});
+
+const menu = Menu.buildFromTemplate(routeForceQuitMenuThroughApp(menuTemplate, app));
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
 const isLinux = process.platform === 'linux';
@@ -129,11 +146,33 @@ const focusMainWindow = () => {
   }
 };
 
-const closeAllWatchers = () => Promise.allSettled([
-  collectionWatcher.closeAllWatchers(),
-  workspaceWatcher.closeAllWatchers(),
-  apiSpecWatcher.closeAllWatchers()
-]);
+const collectRejectedSettlements = (value, errors = []) => {
+  if (Array.isArray(value)) {
+    value.forEach((entry) => collectRejectedSettlements(entry, errors));
+  } else if (value?.status === 'rejected') {
+    errors.push(value.reason);
+  } else if (value?.status === 'fulfilled') {
+    collectRejectedSettlements(value.value, errors);
+  }
+  return errors;
+};
+
+const closeAllWatchers = async () => {
+  const results = await Promise.allSettled([
+    Promise.resolve().then(() => collectionWatcher.closeAllWatchers()),
+    Promise.resolve().then(() => workspaceWatcher.closeAllWatchers()),
+    Promise.resolve().then(() => apiSpecWatcher.closeAllWatchers())
+  ]);
+  const errors = collectRejectedSettlements(results);
+  if (errors.length > 0) {
+    throw new AggregateError(errors, 'Failed to close all application watchers');
+  }
+};
+
+const installForceQuitHandler = (ipc, electronApp) => {
+  ipc.removeHandler('main:force-quit');
+  ipc.handle('main:force-quit', () => electronApp.quit());
+};
 
 // Parse protocol URL from command line arguments (if any)
 appProtocolUrl = getAppProtocolUrlFromArgv(process.argv);
@@ -188,6 +227,14 @@ if (useSingleInstance && !gotTheLock) {
 
 // Prepare the renderer once the app is ready
 app.on('ready', async () => {
+  try {
+    await cleanupStaleTransientStorage();
+  } catch (error) {
+    console.error('Failed to clear stale transient request storage:', error);
+    app.quit();
+    return;
+  }
+
   initializeShellEnv();
 
   if (isDev) {
@@ -511,19 +558,26 @@ app.on('ready', async () => {
 
   // register all ipc handlers
   registerNetworkIpc(mainWindow);
-  registerGlobalEnvironmentsIpc(mainWindow, globalEnvironmentsManager);
-  registerCollectionsIpc(mainWindow, collectionWatcher);
+  registerGlobalEnvironmentsIpc(mainWindow, globalEnvironmentsManager, workspaceConfigCoordinator);
+  registerCollectionsIpc(mainWindow, collectionWatcher, workspaceConfigCoordinator);
+  // The legacy collection handler calls process.exit(); force quit must still pass through before-quit cleanup.
+  installForceQuitHandler(ipcMain, app);
   registerYmlMigrationIpc(mainWindow, collectionWatcher);
   registerPreferencesIpc(mainWindow, collectionWatcher);
   registerSnapshotIpc();
-  registerWorkspaceIpc(mainWindow, workspaceWatcher);
-  registerApiSpecIpc(mainWindow, apiSpecWatcher);
+  unregisterWorkspaceConfigObservation?.();
+  unregisterWorkspaceConfigObservation = registerWorkspaceIpc(
+    mainWindow,
+    workspaceWatcher,
+    workspaceConfigCoordinator
+  );
+  registerApiSpecIpc(mainWindow, apiSpecWatcher, workspaceConfigCoordinator);
   registerNotificationsIpc(mainWindow, collectionWatcher);
   registerFilesystemIpc(mainWindow);
   registerSystemMonitorIpc(mainWindow, systemMonitor);
   registerGitIpc(mainWindow);
   registerOpenAPISyncIpc(mainWindow);
-  registerMockServerIpc(mainWindow);
+  registerMockServerIpc(mainWindow, workspaceConfigCoordinator);
   registerAiIpc(mainWindow);
   registerAiAutocompleteIpc(mainWindow);
   registerMountIpc();
@@ -541,46 +595,113 @@ app.on('ready', async () => {
 // finishes, otherwise the main process exits while native watcher cleanup
 // is mid-flight, and Chromium helper processes can detect the broken IPC
 // channel and abort(), producing the macOS "quit unexpectedly" dialog.
-let quitInProgress = false;
-app.on('before-quit', (event) => {
-  if (quitInProgress) return;
-  quitInProgress = true;
-  event.preventDefault();
+const SHUTDOWN_TIMEOUT_MS = 5000;
+const runShutdownStep = (label, operation, deadline, now = Date.now) => {
+  const remaining = deadline - now();
+  if (remaining <= 0) {
+    const error = new Error(`${label} timed out during shutdown`);
+    error.code = 'ERR_SHUTDOWN_TIMEOUT';
+    return Promise.reject(error);
+  }
 
-  (async () => {
+  let timeout;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeout = setTimeout(() => {
+      const error = new Error(`${label} timed out during shutdown`);
+      error.code = 'ERR_SHUTDOWN_TIMEOUT';
+      reject(error);
+    }, remaining);
+  });
+  return Promise.race([
+    Promise.resolve().then(operation),
+    timeoutPromise
+  ]).finally(() => clearTimeout(timeout));
+};
+
+const runOrderlyShutdown = async (operations, options = {}) => {
+  const now = options.now || Date.now;
+  const deadline = now() + (options.timeoutMs ?? SHUTDOWN_TIMEOUT_MS);
+  const errors = [];
+  const run = async (label, operation) => {
     try {
-      await Promise.race([
-        closeAllWatchers(),
-        // Cap the wait so a stuck watcher can't block exit indefinitely.
-        new Promise((resolve) => setTimeout(resolve, 2000))
-      ]);
-    } catch {}
-
-    try { await require('./ipc/mount').shutdown(); } catch { }
-
-    try { require('./ipc/sqlite').shutdown(); } catch {}
-
-    if (useSingleInstance && gotTheLock) {
-      try { app.releaseSingleInstanceLock(); } catch {}
+      await runShutdownStep(label, operation, deadline, now);
+      return true;
+    } catch (error) {
+      errors.push(error);
+      return false;
     }
-
+  };
+  const runSynchronous = (operation) => {
+    if (!operation) return;
     try {
-      cookiesStore.saveCookieJar(true);
-    } catch (err) {
-      console.warn('Failed to flush cookies on quit', err);
+      operation();
+    } catch (error) {
+      errors.push(error);
     }
+  };
 
-    systemMonitor.stop();
-
-    try {
-      terminalManager.killAll();
-    } catch (err) {
-      console.error('Failed to kill all terminals on quit', err);
+  const watchersClosed = await run('Watcher cleanup', operations.closeWatchers);
+  let rootsCleaned = false;
+  if (watchersClosed) {
+    const mountsStopped = await run('Mount shutdown', operations.shutdownMount);
+    if (mountsStopped) {
+      rootsCleaned = await run('Transient root cleanup', operations.cleanupRoots);
     }
+  }
+  if (rootsCleaned) {
+    await run('Transient verifier shutdown', operations.stopVerifier);
+  }
 
-    app.exit(0);
-  })();
+  runSynchronous(operations.shutdownSqlite);
+  runSynchronous(operations.disposeWorkspaceConfig);
+  runSynchronous(operations.releaseSingleInstanceLock);
+  runSynchronous(operations.saveCookies);
+  runSynchronous(operations.stopSystemMonitor);
+  runSynchronous(operations.killTerminals);
+  return errors;
+};
+
+const createBeforeQuitHandler = ({ electronApp, cleanup, logError = console.error }) => {
+  let shutdownPromise;
+  return (event) => {
+    event.preventDefault();
+    if (shutdownPromise) return shutdownPromise;
+
+    shutdownPromise = Promise.resolve().then(cleanup).then((errors) => {
+      if (errors.length > 0) {
+        logError('Orderly shutdown failed:', new AggregateError(errors, 'Application cleanup did not complete'));
+      }
+      electronApp.exit(errors.length > 0 ? 1 : 0);
+    }).catch((error) => {
+      logError('Unexpected failure during orderly shutdown:', error);
+      electronApp.exit(1);
+    });
+    return shutdownPromise;
+  };
+};
+
+const beforeQuitHandler = createBeforeQuitHandler({
+  electronApp: app,
+  cleanup: () => runOrderlyShutdown({
+    closeWatchers: closeAllWatchers,
+    shutdownMount: () => require('./ipc/mount').shutdown(),
+    cleanupRoots: cleanupCurrentSessionTransientStorage,
+    stopVerifier: stopTransientStorageVerifier,
+    shutdownSqlite: () => require('./ipc/sqlite').shutdown(),
+    disposeWorkspaceConfig: () => {
+      unregisterWorkspaceConfigObservation?.();
+      unregisterWorkspaceConfigObservation = null;
+      workspaceConfigCoordinator.close();
+    },
+    releaseSingleInstanceLock: useSingleInstance && gotTheLock
+      ? () => app.releaseSingleInstanceLock()
+      : null,
+    saveCookies: () => cookiesStore.saveCookieJar(true),
+    stopSystemMonitor: () => systemMonitor.stop(),
+    killTerminals: () => terminalManager.killAll()
+  })
 });
+app.on('before-quit', beforeQuitHandler);
 
 app.on('window-all-closed', app.quit);
 
@@ -622,3 +743,11 @@ function updateZoomLevel(percent) {
   mainWindow.webContents.setZoomLevel(zoomLevel);
   saveZoomPreferences(percent);
 }
+
+module.exports = {
+  createBeforeQuitHandler,
+  installForceQuitHandler,
+  routeForceQuitMenuThroughApp,
+  runOrderlyShutdown,
+  runShutdownStep
+};

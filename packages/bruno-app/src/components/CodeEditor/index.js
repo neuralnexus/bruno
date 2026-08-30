@@ -29,7 +29,7 @@ import {
   getDocKey,
   readPersistedEditorState,
   writePersistedEditorState
-} from './state-persistence';
+} from 'providers/App/CodeEditorPersistence';
 import { usePersistenceScope } from 'hooks/usePersistedState/PersistedScopeProvider';
 
 const CodeMirror = require('codemirror');
@@ -62,7 +62,7 @@ class CodeEditor extends React.Component {
     };
   }
 
-  // Thin wrapper around the pure getDocKey helper from state-persistence.js.
+  // Thin wrapper around the app-owned persistence helper.
   // Kept on the class so the rest of the lifecycle code reads naturally.
   _getDocKey() {
     return getDocKey(this.props);
@@ -203,11 +203,15 @@ class CodeEditor extends React.Component {
       const docKey = getDocKey(this.props);
       this._currentDocKey = docKey;
       this.cachedValue = editor.getValue();
-      applyEditorState(
-        editor,
-        readPersistedEditorState({ scope: this.props.persistenceScope, key: docKey }),
-        this.cachedValue
-      );
+      if (this.props.disablePersistence) {
+        writePersistedEditorState({ scope: this.props.persistenceScope, key: docKey, state: null });
+      } else {
+        applyEditorState(
+          editor,
+          readPersistedEditorState({ scope: this.props.persistenceScope, key: docKey }),
+          this.cachedValue
+        );
+      }
 
       editor.setOption('lint', this.props.mode && editor.getValue().trim().length > 0 ? this.lintOptions : false);
       editor.on('change', this._onEdit);
@@ -219,7 +223,7 @@ class CodeEditor extends React.Component {
       // Debounced so rapid fold/unfold (e.g. Cmd-Y to fold all) doesn't write
       // to localStorage on every event.
       this._persistViewStateDebounced = debounce(() => {
-        if (!this.editor || !this._currentDocKey) return;
+        if (!this.editor || !this._currentDocKey || this.props.disablePersistence) return;
         writePersistedEditorState({
           scope: this.props.persistenceScope,
           key: this._currentDocKey,
@@ -281,7 +285,9 @@ class CodeEditor extends React.Component {
           scriptType: this.props.scriptType,
           isEnabled: () => {
             const ai = this.props.aiPreferences;
-            return Boolean(ai?.enabled) && ai?.autocomplete?.enabled !== false;
+            return !this.props.isTransient
+              && Boolean(ai?.enabled)
+              && ai?.autocomplete?.enabled !== false;
           },
           getTriggerMode: () => this.props.aiPreferences?.autocomplete?.triggerMode || 'debounced',
           getContext: () => buildAutocompleteContext({
@@ -339,19 +345,23 @@ class CodeEditor extends React.Component {
         // any view state previously persisted for the incoming tab.
         if (this._currentDocKey) {
           writePersistedEditorState({
-            scope: this.props.persistenceScope,
+            scope: prevProps.persistenceScope,
             key: this._currentDocKey,
-            state: captureEditorState(this.editor)
+            state: prevProps.disablePersistence ? null : captureEditorState(this.editor)
           });
         }
         this.cachedValue = String(this?.props?.value ?? '');
         this.editor.setValue(String(this.props.value) || '');
         this._currentDocKey = newDocKey;
-        applyEditorState(
-          this.editor,
-          readPersistedEditorState({ scope: this.props.persistenceScope, key: newDocKey }),
-          this.cachedValue
-        );
+        if (this.props.disablePersistence) {
+          writePersistedEditorState({ scope: this.props.persistenceScope, key: newDocKey, state: null });
+        } else {
+          applyEditorState(
+            this.editor,
+            readPersistedEditorState({ scope: this.props.persistenceScope, key: newDocKey }),
+            this.cachedValue
+          );
+        }
         // setValue resets the editor's mode-overlay state — re-apply the
         // brunovariables overlay and re-evaluate lint config for the new content.
         this.addOverlay();
@@ -369,6 +379,10 @@ class CodeEditor extends React.Component {
         this.cachedValue = String(this?.props?.value ?? '');
         this.editor.setValue(String(this.props.value) || '');
         this.editor.setCursor(cursor);
+        writePersistedEditorState({ scope: this.props.persistenceScope, key: this._currentDocKey, state: null });
+      }
+
+      if (this.props.disablePersistence && !prevProps.disablePersistence && this._currentDocKey) {
         writePersistedEditorState({ scope: this.props.persistenceScope, key: this._currentDocKey, state: null });
       }
     }
@@ -422,12 +436,14 @@ class CodeEditor extends React.Component {
       // Snapshot view state to localStorage before tearing down the editor so
       // the next mount of a CodeEditor with this docKey can restore folds,
       // cursor, selection, undo history, and scroll position.
-      if (this._currentDocKey) {
+      if (this._currentDocKey && !this.props.disablePersistence) {
         writePersistedEditorState({
           scope: this.props.persistenceScope,
           key: this._currentDocKey,
           state: captureEditorState(this.editor)
         });
+      } else if (this._currentDocKey) {
+        writePersistedEditorState({ scope: this.props.persistenceScope, key: this._currentDocKey, state: null });
       }
 
       this.aiAutocompleteCleanup?.();
@@ -518,11 +534,17 @@ class CodeEditor extends React.Component {
 const CodeEditorWithPersistenceScope = React.forwardRef((props, ref) => {
   const persistenceScope = usePersistenceScope();
   const aiPreferences = useSelector((state) => state.app.preferences?.ai);
+  const isTransientTab = useSelector((state) => Boolean(
+    state.tabs?.tabs?.some((tab) => tab.uid === persistenceScope && tab.isTransient)
+  ));
+  const isTransient = Boolean(props.item?.isTransient || isTransientTab);
   return (
     <CodeEditor
       {...props}
       persistenceScope={persistenceScope}
       aiPreferences={aiPreferences}
+      disablePersistence={isTransient}
+      isTransient={isTransient}
       ref={ref}
     />
   );

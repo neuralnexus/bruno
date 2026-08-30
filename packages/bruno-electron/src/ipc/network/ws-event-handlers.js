@@ -13,7 +13,7 @@ const {
   mergeAuth,
   getFormattedCollectionOauth2Credentials
 } = require('../../utils/collection');
-const { getProcessEnvVars } = require('../../store/process-env');
+const { resolveRequestProcessEnv } = require('./workspace-context');
 const {
   getOAuth2TokenUsingPasswordCredentials,
   getOAuth2TokenUsingClientCredentials,
@@ -23,7 +23,7 @@ const { interpolateString } = require('./interpolate-string');
 const path = require('node:path');
 const { setAuthHeaders } = require('./prepare-request');
 
-const prepareWsRequest = async (item, collection, environment, runtimeVariables, certsAndProxyConfig = {}) => {
+const prepareWsRequest = async (item, collection, environment, runtimeVariables, certsAndProxyConfig = {}, processEnvVars = {}) => {
   const request = item.draft ? item.draft.request : item.request;
   const collectionRoot = collection?.draft?.root ? get(collection, 'draft.root', {}) : get(collection, 'root', {});
   const brunoConfig = collection.draft?.brunoConfig
@@ -69,7 +69,6 @@ const prepareWsRequest = async (item, collection, environment, runtimeVariables,
   }
 
   const envVars = getEnvVars(environment);
-  const processEnvVars = getProcessEnvVars(collection.uid);
   const { promptVariables = {} } = collection;
 
   let wsRequest = {
@@ -301,10 +300,11 @@ const registerWsEventHandlers = (window) => {
   // Start a new WebSocket connection
   ipcMain.handle(
     'renderer:ws:start-connection',
-    async (event, { request, collection, environment, runtimeVariables, settings, options = {} }) => {
+    async (event, { request, collection, environment, runtimeVariables, settings, options = {}, workspaceContext }) => {
       try {
+        const { processEnvVars } = resolveRequestProcessEnv(collection.uid, workspaceContext);
         const requestCopy = cloneDeep(request);
-        const preparedRequest = await prepareWsRequest(requestCopy, collection, environment, runtimeVariables, {});
+        const preparedRequest = await prepareWsRequest(requestCopy, collection, environment, runtimeVariables, {}, processEnvVars);
         const connectOnly = options?.connectOnly ?? false;
         const requestSent = {
           type: 'request',
@@ -399,10 +399,11 @@ const registerWsEventHandlers = (window) => {
 
   ipcMain.handle(
     'renderer:ws:queue-message',
-    async (event, { item, collection, environment, runtimeVariables, selectedMessageIndex }) => {
+    async (event, { item, collection, environment, runtimeVariables, selectedMessageIndex, workspaceContext }) => {
       try {
+        const { processEnvVars } = resolveRequestProcessEnv(collection.uid, workspaceContext);
         const itemCopy = cloneDeep(item);
-        const preparedRequest = await prepareWsRequest(itemCopy, collection, environment, runtimeVariables, {});
+        const preparedRequest = await prepareWsRequest(itemCopy, collection, environment, runtimeVariables, {}, processEnvVars);
 
         const messages = preparedRequest.body?.ws;
         if (!messages || !Array.isArray(messages)) {

@@ -1,15 +1,17 @@
 import { createSlice } from '@reduxjs/toolkit';
 import { normalizePath } from 'utils/common/path';
+import { getActiveWorkspaceContext } from 'utils/network';
 
 const initialState = {
-  // Map of collectionUid -> { hasUpdates, lastChecked, error }
+  // Maps are keyed by workspaceUid + collectionUid so reused collection UIDs cannot leak state across workspaces.
   // Lightweight indicator state for the toolbar status badge — fed by
   // background polling. Full drift data lives in `drift` (this slice).
   collectionUpdates: {},
   // Whether App level OpenAPI polling is enabled
   pollingEnabled: true,
   // Last poll timestamp
-  lastPollTime: null,
+  lastPollTime: {},
+  pollSessionTokens: {},
   // Map of collectionUid -> { activeTab, expandedSections, expandedRows }
   tabUiState: {},
   // Map of collectionUid -> { title, version, endpointCount }
@@ -25,116 +27,143 @@ export const openapiSyncSlice = createSlice({
   initialState,
   reducers: {
     setCollectionUpdate: (state, action) => {
-      const { collectionUid, hasUpdates, error } = action.payload;
-      state.collectionUpdates[collectionUid] = {
+      const { scopeKey, hasUpdates, error } = action.payload;
+      if (!scopeKey) return;
+      state.collectionUpdates[scopeKey] = {
         hasUpdates,
         error,
         lastChecked: Date.now()
       };
     },
     clearCollectionUpdate: (state, action) => {
-      const { collectionUid } = action.payload;
-      delete state.collectionUpdates[collectionUid];
+      const { scopeKey } = action.payload;
+      if (!scopeKey) return;
+      delete state.collectionUpdates[scopeKey];
     },
     clearCollectionState: (state, action) => {
-      const { collectionUid } = action.payload;
-      delete state.collectionUpdates[collectionUid];
-      delete state.tabUiState[collectionUid];
-      delete state.storedSpecMeta[collectionUid];
-      delete state.storedSpec[collectionUid];
-      delete state.drift[collectionUid];
+      const { scopeKey } = action.payload;
+      if (!scopeKey) return;
+      delete state.collectionUpdates[scopeKey];
+      delete state.tabUiState[scopeKey];
+      delete state.storedSpecMeta[scopeKey];
+      delete state.storedSpec[scopeKey];
+      delete state.drift[scopeKey];
     },
     setDrift: (state, action) => {
-      const { collectionUid, patch } = action.payload;
-      state.drift[collectionUid] = { ...state.drift[collectionUid], ...patch };
+      const { scopeKey, patch } = action.payload;
+      if (!scopeKey) return;
+      state.drift[scopeKey] = { ...state.drift[scopeKey], ...patch };
     },
     clearDrift: (state, action) => {
-      const { collectionUid } = action.payload;
-      delete state.drift[collectionUid];
+      const { scopeKey } = action.payload;
+      if (!scopeKey) return;
+      delete state.drift[scopeKey];
     },
     clearOpenApiSyncTabState: (state, action) => {
-      const { collectionUid } = action.payload;
-      delete state.drift[collectionUid];
-      delete state.storedSpec[collectionUid];
-      delete state.tabUiState[collectionUid];
+      const { scopeKey } = action.payload;
+      if (!scopeKey) return;
+      delete state.drift[scopeKey];
+      delete state.storedSpec[scopeKey];
+      delete state.tabUiState[scopeKey];
     },
     setStoredSpec: (state, action) => {
-      const { collectionUid, spec } = action.payload;
+      const { scopeKey, spec } = action.payload;
+      if (!scopeKey) return;
       if (spec === null || spec === undefined) {
-        delete state.storedSpec[collectionUid];
+        delete state.storedSpec[scopeKey];
       } else {
-        state.storedSpec[collectionUid] = spec;
+        state.storedSpec[scopeKey] = spec;
       }
     },
     setStoredSpecMeta: (state, action) => {
-      const { collectionUid, title, version, endpointCount } = action.payload;
-      state.storedSpecMeta[collectionUid] = { title, version, endpointCount };
+      const { scopeKey, title, version, endpointCount } = action.payload;
+      if (!scopeKey) return;
+      state.storedSpecMeta[scopeKey] = { title, version, endpointCount };
     },
     setPollingEnabled: (state, action) => {
       state.pollingEnabled = action.payload;
     },
     setLastPollTime: (state, action) => {
-      state.lastPollTime = action.payload;
+      const { workspaceUid, timestamp } = action.payload;
+      state.lastPollTime ||= {};
+      if (workspaceUid) state.lastPollTime[workspaceUid] = timestamp;
+    },
+    startOpenAPIPollSession: (state, action) => {
+      const { workspaceUid, token } = action.payload;
+      state.pollSessionTokens ||= {};
+      if (workspaceUid && token) state.pollSessionTokens[workspaceUid] = token;
+    },
+    stopOpenAPIPollSession: (state, action) => {
+      const { workspaceUid, token } = action.payload;
+      if (workspaceUid && state.pollSessionTokens?.[workspaceUid] === token) {
+        delete state.pollSessionTokens[workspaceUid];
+      }
     },
     // UI state reducers
     setTabUiState: (state, action) => {
-      const { collectionUid, ...uiState } = action.payload;
-      if (!state.tabUiState[collectionUid]) {
-        state.tabUiState[collectionUid] = {};
+      const { scopeKey, ...uiState } = action.payload;
+      if (!scopeKey) return;
+      if (!state.tabUiState[scopeKey]) {
+        state.tabUiState[scopeKey] = {};
       }
-      Object.assign(state.tabUiState[collectionUid], uiState);
+      Object.assign(state.tabUiState[scopeKey], uiState);
     },
     toggleSectionExpanded: (state, action) => {
-      const { collectionUid, sectionKey } = action.payload;
-      if (!state.tabUiState[collectionUid]) {
-        state.tabUiState[collectionUid] = {};
+      const { scopeKey, sectionKey } = action.payload;
+      if (!scopeKey) return;
+      if (!state.tabUiState[scopeKey]) {
+        state.tabUiState[scopeKey] = {};
       }
-      if (!state.tabUiState[collectionUid].expandedSections) {
-        state.tabUiState[collectionUid].expandedSections = {};
+      if (!state.tabUiState[scopeKey].expandedSections) {
+        state.tabUiState[scopeKey].expandedSections = {};
       }
-      const current = state.tabUiState[collectionUid].expandedSections[sectionKey];
-      state.tabUiState[collectionUid].expandedSections[sectionKey] = !current;
+      const current = state.tabUiState[scopeKey].expandedSections[sectionKey];
+      state.tabUiState[scopeKey].expandedSections[sectionKey] = !current;
     },
     setSectionExpanded: (state, action) => {
-      const { collectionUid, sectionKey, expanded } = action.payload;
-      if (!state.tabUiState[collectionUid]) {
-        state.tabUiState[collectionUid] = {};
+      const { scopeKey, sectionKey, expanded } = action.payload;
+      if (!scopeKey) return;
+      if (!state.tabUiState[scopeKey]) {
+        state.tabUiState[scopeKey] = {};
       }
-      if (!state.tabUiState[collectionUid].expandedSections) {
-        state.tabUiState[collectionUid].expandedSections = {};
+      if (!state.tabUiState[scopeKey].expandedSections) {
+        state.tabUiState[scopeKey].expandedSections = {};
       }
-      state.tabUiState[collectionUid].expandedSections[sectionKey] = expanded;
+      state.tabUiState[scopeKey].expandedSections[sectionKey] = expanded;
     },
     toggleRowExpanded: (state, action) => {
-      const { collectionUid, rowKey } = action.payload;
-      if (!state.tabUiState[collectionUid]) {
-        state.tabUiState[collectionUid] = {};
+      const { scopeKey, rowKey } = action.payload;
+      if (!scopeKey) return;
+      if (!state.tabUiState[scopeKey]) {
+        state.tabUiState[scopeKey] = {};
       }
-      if (!state.tabUiState[collectionUid].expandedRows) {
-        state.tabUiState[collectionUid].expandedRows = {};
+      if (!state.tabUiState[scopeKey].expandedRows) {
+        state.tabUiState[scopeKey].expandedRows = {};
       }
-      const current = state.tabUiState[collectionUid].expandedRows[rowKey];
-      state.tabUiState[collectionUid].expandedRows[rowKey] = !current;
+      const current = state.tabUiState[scopeKey].expandedRows[rowKey];
+      state.tabUiState[scopeKey].expandedRows[rowKey] = !current;
     },
     setReviewDecision: (state, action) => {
-      const { collectionUid, endpointId, decision } = action.payload;
-      if (!state.tabUiState[collectionUid]) {
-        state.tabUiState[collectionUid] = {};
+      const { scopeKey, endpointId, decision } = action.payload;
+      if (!scopeKey) return;
+      if (!state.tabUiState[scopeKey]) {
+        state.tabUiState[scopeKey] = {};
       }
-      if (!state.tabUiState[collectionUid].reviewDecisions) {
-        state.tabUiState[collectionUid].reviewDecisions = {};
+      if (!state.tabUiState[scopeKey].reviewDecisions) {
+        state.tabUiState[scopeKey].reviewDecisions = {};
       }
-      state.tabUiState[collectionUid].reviewDecisions[endpointId] = decision;
+      state.tabUiState[scopeKey].reviewDecisions[endpointId] = decision;
     },
     setReviewDecisions: (state, action) => {
-      const { collectionUid, decisions } = action.payload;
-      if (!state.tabUiState[collectionUid]) {
-        state.tabUiState[collectionUid] = {};
+      const { scopeKey, decisions } = action.payload;
+      if (!scopeKey) return;
+      if (!state.tabUiState[scopeKey]) {
+        state.tabUiState[scopeKey] = {};
       }
       // Merge into existing decisions instead of replacing, so decisions
       // for other change types (e.g., specChanges) are preserved
-      state.tabUiState[collectionUid].reviewDecisions = {
-        ...state.tabUiState[collectionUid].reviewDecisions,
+      state.tabUiState[scopeKey].reviewDecisions = {
+        ...state.tabUiState[scopeKey].reviewDecisions,
         ...decisions
       };
     }
@@ -157,18 +186,75 @@ export const {
   setStoredSpecMeta,
   setDrift,
   clearDrift,
-  clearOpenApiSyncTabState
+  clearOpenApiSyncTabState,
+  startOpenAPIPollSession,
+  stopOpenAPIPollSession
 } = openapiSyncSlice.actions;
 
+export const getOpenAPISyncScopeKey = (workspaceUid, collectionUid) => (
+  workspaceUid && collectionUid ? `${workspaceUid}::${collectionUid}` : null
+);
+
+export const selectOpenAPISyncScopeKey = (state, collectionUid) => (
+  getOpenAPISyncScopeKey(state.workspaces?.activeWorkspaceUid, collectionUid)
+);
+
+const captureOpenAPISyncScope = (state, collection, pollSessionToken = null) => {
+  const workspaceContext = getActiveWorkspaceContext(state);
+  const workspace = state.workspaces?.workspaces?.find(
+    (candidate) => candidate.uid === workspaceContext.workspaceUid
+  );
+  const collectionBelongsToWorkspace = workspace?.scratchCollectionUid === collection.uid
+    || workspace?.collections?.some((candidate) => candidate.path
+      && normalizePath(candidate.path) === normalizePath(collection.pathname));
+  if (!collectionBelongsToWorkspace) {
+    throw new Error('OpenAPI sync collection does not belong to the active workspace');
+  }
+  return {
+    workspaceContext,
+    workspaceUid: workspaceContext.workspaceUid,
+    collectionUid: collection.uid,
+    collectionPathname: collection.pathname,
+    scopeKey: getOpenAPISyncScopeKey(workspaceContext.workspaceUid, collection.uid),
+    pollSessionToken
+  };
+};
+
+const isOpenAPISyncScopeCurrent = (state, scope) => {
+  let workspaceContext;
+  try {
+    workspaceContext = getActiveWorkspaceContext(state);
+  } catch (_error) {
+    return false;
+  }
+  const collection = state.collections?.collections?.find((candidate) => candidate.uid === scope.collectionUid);
+  const activeWorkspace = state.workspaces?.workspaces?.find(
+    (candidate) => candidate.uid === workspaceContext.workspaceUid
+  );
+  const collectionBelongsToWorkspace = Boolean(collection && (
+    activeWorkspace?.scratchCollectionUid === collection.uid
+    || activeWorkspace?.collections?.some((candidate) => candidate.path
+      && normalizePath(candidate.path) === normalizePath(collection.pathname))
+  ));
+  return workspaceContext.workspaceUid === scope.workspaceUid
+    && normalizePath(workspaceContext.workspacePathname || '') === normalizePath(scope.workspaceContext.workspacePathname || '')
+    && normalizePath(collection?.pathname || '') === normalizePath(scope.collectionPathname || '')
+    && collectionBelongsToWorkspace
+    && (!scope.pollSessionToken
+      || state.openapiSync?.pollSessionTokens?.[scope.workspaceUid] === scope.pollSessionToken);
+};
+
 // Lightweight thunk for polling — only checks hash, no deep comparison
-export const checkCollectionForUpdates = (collection) => async (dispatch) => {
+export const checkCollectionForUpdates = (collection, pollSessionToken = null) => async (dispatch, getState) => {
   if (!collection?.brunoConfig?.openapi?.[0]?.sourceUrl) {
     return null;
   }
 
+  let scope;
   try {
     const { ipcRenderer } = window;
     const syncConfig = collection.brunoConfig.openapi[0];
+    scope = captureOpenAPISyncScope(getState(), collection, pollSessionToken);
     const result = await ipcRenderer.invoke('renderer:check-openapi-updates', {
       collectionUid: collection.uid,
       collectionPath: collection.pathname,
@@ -179,20 +265,23 @@ export const checkCollectionForUpdates = (collection) => async (dispatch) => {
         environments: collection.environments,
         runtimeVariables: collection.runtimeVariables,
         globalEnvironmentVariables: collection.globalEnvironmentVariables
-      }
+      },
+      workspaceContext: scope.workspaceContext
     });
+    if (!isOpenAPISyncScopeCurrent(getState(), scope)) return null;
 
     dispatch(setCollectionUpdate({
-      collectionUid: collection.uid,
+      scopeKey: scope.scopeKey,
       hasUpdates: result.hasUpdates || false,
       error: result.error || null
     }));
 
     return result;
   } catch (error) {
+    if (!scope || !isOpenAPISyncScopeCurrent(getState(), scope)) return null;
     console.error('[OpenAPI Sync] Error checking for updates:', error);
     dispatch(setCollectionUpdate({
-      collectionUid: collection.uid,
+      scopeKey: scope.scopeKey,
       hasUpdates: false,
       error: error.message
     }));
@@ -201,11 +290,25 @@ export const checkCollectionForUpdates = (collection) => async (dispatch) => {
 };
 
 // Thunk to check active workspace collections for updates (respects per-collection autoCheck and autoCheckInterval)
-export const checkActiveWorkspaceCollectionsForUpdates = () => async (dispatch, getState) => {
+export const checkActiveWorkspaceCollectionsForUpdates = (pollSessionToken = null) => async (dispatch, getState) => {
   const state = getState();
   const collections = state.collections?.collections || [];
   const { workspaces, activeWorkspaceUid } = state.workspaces;
   const activeWorkspace = workspaces.find((w) => w.uid === activeWorkspaceUid);
+  if (!activeWorkspace) return;
+  const workspaceContext = getActiveWorkspaceContext(state);
+  const isCurrentPoll = () => {
+    let currentContext;
+    try {
+      currentContext = getActiveWorkspaceContext(getState());
+    } catch (_error) {
+      return false;
+    }
+    return currentContext.workspaceUid === workspaceContext.workspaceUid
+      && normalizePath(currentContext.workspacePathname || '') === normalizePath(workspaceContext.workspacePathname || '')
+      && (!pollSessionToken
+        || getState().openapiSync?.pollSessionTokens?.[activeWorkspaceUid] === pollSessionToken);
+  };
   const now = Date.now();
 
   // Filter to active workspace collections that have OpenAPI sync configured and auto-check enabled
@@ -222,15 +325,19 @@ export const checkActiveWorkspaceCollectionsForUpdates = () => async (dispatch, 
   for (const collection of syncableCollections) {
     const syncConfig = collection.brunoConfig.openapi[0];
     const intervalMs = (syncConfig.autoCheckInterval || 5) * 60 * 1000;
-    const lastChecked = state.openapiSync?.collectionUpdates?.[collection.uid]?.lastChecked || 0;
+    const scopeKey = getOpenAPISyncScopeKey(activeWorkspaceUid, collection.uid);
+    const lastChecked = state.openapiSync?.collectionUpdates?.[scopeKey]?.lastChecked || 0;
 
     // Only check if enough time has elapsed since last check for this collection
     if (now - lastChecked >= intervalMs) {
-      await dispatch(checkCollectionForUpdates(collection));
+      await dispatch(checkCollectionForUpdates(collection, pollSessionToken));
+      if (!isCurrentPoll()) return;
     }
   }
 
-  dispatch(setLastPollTime(Date.now()));
+  if (isCurrentPoll()) {
+    dispatch(setLastPollTime({ workspaceUid: activeWorkspaceUid, timestamp: Date.now() }));
+  }
 };
 
 export default openapiSyncSlice.reducer;

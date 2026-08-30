@@ -107,6 +107,19 @@ export const findItemInCollectionByItemUid = (collection, itemUid) => {
 
 export const findParentItemInCollectionByPathname = (collection, pathname) => {
   let flattenedItems = flattenItems(collection.items);
+  const item = findItemByPathname(flattenedItems, pathname);
+
+  if (item && Object.prototype.hasOwnProperty.call(item, 'logicalParentUid')) {
+    const logicalSource = findItem(flattenedItems, item.logicalSourceItemUid);
+    if (logicalSource) {
+      return find(flattenedItems, (candidate) => {
+        return candidate.items && find(candidate.items, (child) => child.uid === logicalSource.uid);
+      }) || null;
+    }
+
+    if (!item.logicalParentUid) return null;
+    return findItem(flattenedItems, item.logicalParentUid) || null;
+  }
 
   return find(flattenedItems, (item) => {
     return item.items && find(item.items, (i) => i.pathname === pathname);
@@ -124,6 +137,19 @@ export const findItemInCollection = (collection, itemUid) => {
 
 export const findParentItemInCollection = (collection, itemUid) => {
   let flattenedItems = flattenItems(collection.items);
+  const item = findItem(flattenedItems, itemUid);
+
+  if (item && Object.prototype.hasOwnProperty.call(item, 'logicalParentUid')) {
+    const logicalSource = findItem(flattenedItems, item.logicalSourceItemUid);
+    if (logicalSource) {
+      return find(flattenedItems, (candidate) => {
+        return candidate.items && find(candidate.items, (child) => child.uid === logicalSource.uid);
+      }) || null;
+    }
+
+    if (!item.logicalParentUid) return null;
+    return findItem(flattenedItems, item.logicalParentUid) || null;
+  }
 
   return find(flattenedItems, (item) => {
     return item.items && find(item.items, (i) => i.uid === itemUid);
@@ -696,20 +722,23 @@ export const transformCollectionToSaveToExportAsFile = (collection, options = {}
   return collectionToSave;
 };
 
-export const transformRequestToSaveToFilesystem = (item) => {
+export const transformRequestToSaveToFilesystem = (item, { allowPotentiallyLossyRaw = false } = {}) => {
   const _item = item.draft ? item.draft : item;
 
   // Standalone app items have no request, emit only what the filestore needs.
   if (_item.type === 'app') {
-    return {
+    const itemToSave = {
       uid: _item.uid,
       type: 'app',
       name: _item.name,
+      description: _item.description,
       seq: _item.seq,
       tags: _item.tags,
       settings: _item.settings,
       app: { code: _item.app?.code || '' }
     };
+    assertTransientRawFidelity(item, _item, itemToSave, allowPotentiallyLossyRaw);
+    return itemToSave;
   }
 
   // Transform examples to ensure status is a number
@@ -821,6 +850,7 @@ export const transformRequestToSaveToFilesystem = (item) => {
     };
   }
 
+  assertTransientRawFidelity(item, _item, itemToSave, allowPotentiallyLossyRaw);
   return itemToSave;
 };
 
@@ -923,7 +953,7 @@ export const isItemAFolder = (item) => {
  * @returns {{ folderCount: number, requestCount: number }}
  */
 export const getCollectionItemCounts = (items = []) => {
-  const flattened = flattenItems(items);
+  const flattened = flattenItems(items).filter((item) => !item.isTransient);
   return {
     folderCount: flattened.filter(isItemAFolder).length,
     requestCount: flattened.filter(isItemARequest).length
@@ -1077,11 +1107,27 @@ export const refreshUidsInItem = (item) => {
 
   each(get(item, 'request.headers'), (header) => (header.uid = uuid()));
   each(get(item, 'request.params'), (param) => (param.uid = uuid()));
+  each(get(item, 'request.vars.req'), (variable) => (variable.uid = uuid()));
+  each(get(item, 'request.vars.res'), (variable) => (variable.uid = uuid()));
   each(get(item, 'request.body.multipartForm'), (param) => (param.uid = uuid()));
   each(get(item, 'request.body.formUrlEncoded'), (param) => (param.uid = uuid()));
   each(get(item, 'request.body.file'), (param) => (param.uid = uuid()));
   each(get(item, 'request.body.ws'), (msg) => (msg.uid = uuid()));
   each(get(item, 'request.assertions'), (assertion) => (assertion.uid = uuid()));
+  each(get(item, 'examples'), (example) => {
+    example.uid = uuid();
+    example.itemUid = item.uid;
+    each(get(example, 'request.headers'), (header) => (header.uid = uuid()));
+    each(get(example, 'request.params'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.vars.req'), (variable) => (variable.uid = uuid()));
+    each(get(example, 'request.vars.res'), (variable) => (variable.uid = uuid()));
+    each(get(example, 'request.body.multipartForm'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.body.formUrlEncoded'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.body.file'), (param) => (param.uid = uuid()));
+    each(get(example, 'request.body.ws'), (msg) => (msg.uid = uuid()));
+    each(get(example, 'request.assertions'), (assertion) => (assertion.uid = uuid()));
+    each(get(example, 'response.headers'), (header) => (header.uid = uuid()));
+  });
 
   return item;
 };
@@ -1093,6 +1139,11 @@ export const deleteUidsInItem = (item) => {
   const bodyFormUrlEncoded = get(item, 'request.body.formUrlEncoded', []);
   const bodyMultipartForm = get(item, 'request.body.multipartForm', []);
   const file = get(item, 'request.body.file', []);
+  const requestVars = [
+    ...get(item, 'request.vars.req', []),
+    ...get(item, 'request.vars.res', [])
+  ];
+  const websocketMessages = get(item, 'request.body.ws', []);
   const assertions = get(item, 'request.assertions', []);
 
   params.forEach((param) => delete param.uid);
@@ -1100,7 +1151,25 @@ export const deleteUidsInItem = (item) => {
   bodyFormUrlEncoded.forEach((param) => delete param.uid);
   bodyMultipartForm.forEach((param) => delete param.uid);
   file.forEach((param) => delete param.uid);
+  requestVars.forEach((variable) => delete variable.uid);
+  websocketMessages.forEach((message) => delete message.uid);
   assertions.forEach((assertion) => delete assertion.uid);
+  get(item, 'examples', []).forEach((example) => {
+    delete example.uid;
+    delete example.itemUid;
+    [
+      ...get(example, 'request.headers', []),
+      ...get(example, 'request.params', []),
+      ...get(example, 'request.vars.req', []),
+      ...get(example, 'request.vars.res', []),
+      ...get(example, 'request.body.multipartForm', []),
+      ...get(example, 'request.body.formUrlEncoded', []),
+      ...get(example, 'request.body.file', []),
+      ...get(example, 'request.body.ws', []),
+      ...get(example, 'request.assertions', []),
+      ...get(example, 'response.headers', [])
+    ].forEach((entry) => delete entry.uid);
+  });
 
   return item;
 };
@@ -1140,7 +1209,15 @@ export const areItemsTheSameExceptSeqUpdate = (_item1, _item2) => {
  * but excludes examples from the comparison to determine if the save dot should be shown
  */
 export const hasRequestChanges = (item) => {
-  if (!item || !item.draft) {
+  if (!item) {
+    return false;
+  }
+
+  if (item.isTransientDuplicate) {
+    return true;
+  }
+
+  if (!item.draft) {
     return false;
   }
 
@@ -1157,6 +1234,490 @@ export const hasRequestChanges = (item) => {
   return !isEqual(originalItem, draftItem);
 };
 
+export const hasStructuredRequestChanges = (item) => {
+  if (!item?.draft) return false;
+
+  try {
+    const original = cloneDeep(item);
+    const draft = cloneDeep(item.draft);
+    delete original.draft;
+    delete draft.draft;
+    const originalItem = transformRequestToSaveToFilesystem(original);
+    const draftItem = transformRequestToSaveToFilesystem(draft);
+    deleteUidsInItem(originalItem);
+    deleteUidsInItem(draftItem);
+    return !isEqual(originalItem, draftItem);
+  } catch {
+    return true;
+  }
+};
+
+export const FILE_MODE_STRUCTURED_FIELDS = [
+  'type',
+  'name',
+  'description',
+  'seq',
+  'settings',
+  'tags',
+  'app',
+  'examples',
+  'request'
+];
+
+// Parsed file content replaces persisted fields. Runtime state such as pathname,
+// responses, and the exact raw source remains owned by the renderer item.
+export const replaceRequestFileModeStructuredFields = (item, parsedItem) => {
+  const nextItem = cloneDeep(item || {});
+  FILE_MODE_STRUCTURED_FIELDS.forEach((field) => delete nextItem[field]);
+  FILE_MODE_STRUCTURED_FIELDS.forEach((field) => {
+    if (Object.prototype.hasOwnProperty.call(parsedItem || {}, field)) {
+      nextItem[field] = cloneDeep(parsedItem[field]);
+    }
+  });
+  return nextItem;
+};
+
+// Raw provenance is deliberately separate from rawStructuredFingerprint. The
+// former protects authored/token-preserving content; the latter only records
+// which structured state was current when that raw content became authoritative.
+export const hasRequestFileModeRawProvenance = (item) => {
+  const activeItem = item?.draft || item;
+  return Boolean(
+    item?.draft
+    && typeof activeItem?.raw === 'string'
+    && !activeItem.rawIsTransientBootstrap
+    && (item._fileModeRawProvenance
+      || activeItem._fileModeRawProvenance
+      || item._duplicateRawMetadataDetached
+      || activeItem._duplicateRawMetadataDetached
+      || item.hasFileModeDraft
+      || activeItem.hasFileModeDraft
+      || activeItem.raw !== item.raw)
+  );
+};
+
+export const isDuplicateRawMetadataDetached = (item) => {
+  const activeItem = item?.draft || item;
+  return Boolean(item?._duplicateRawMetadataDetached || activeItem?._duplicateRawMetadataDetached);
+};
+
+function hashFileModeFingerprint(content) {
+  let first = 2166136261;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < content.length; index += 1) {
+    const code = content.charCodeAt(index);
+    first = Math.imul(first ^ code, 16777619);
+    second = Math.imul(second ^ code, 2246822519);
+  }
+  return `${content.length}:${first >>> 0}:${second >>> 0}`;
+}
+
+function getTransformedFileModeFingerprint(transformedItem, { excludeMetadata = false } = {}) {
+  const comparableItem = normalizeTransformedFileModeItem(transformedItem, undefined, {
+    canonicalizeSerializerDefaults: true
+  });
+  if (excludeMetadata) {
+    delete comparableItem.name;
+    delete comparableItem.seq;
+  }
+  return hashFileModeFingerprint(encodeFingerprintValue(comparableItem));
+}
+
+function assertTransientRawFidelity(item, activeItem, transformedItem, allowPotentiallyLossyRaw) {
+  if (allowPotentiallyLossyRaw || (!item?.isTransient && !activeItem?.isTransient)) return;
+  const hasRawProvenance = Boolean(
+    item?._fileModeRawProvenance
+    || item?.hasFileModeDraft
+    || item?._duplicateRawMetadataDetached
+    || activeItem?._fileModeRawProvenance
+    || activeItem?.hasFileModeDraft
+    || activeItem?._duplicateRawMetadataDetached
+  );
+  if (!hasRawProvenance) return;
+
+  const baseline = activeItem?.rawStructuredContentFingerprint
+    ?? item?.rawStructuredContentFingerprint;
+  const current = getTransformedFileModeFingerprint(transformedItem, { excludeMetadata: true });
+  if (typeof baseline !== 'string' || baseline !== current) {
+    throw new Error('Authored File Mode content cannot be saved without losing structured changes');
+  }
+}
+
+function encodeFingerprintValue(value, ancestors = new Set()) {
+  if (value === null) return 'null;';
+
+  switch (typeof value) {
+    case 'undefined':
+      return 'undefined;';
+    case 'boolean':
+      return value ? 'boolean:1;' : 'boolean:0;';
+    case 'number': {
+      const encoded = Number.isNaN(value)
+        ? 'NaN'
+        : value === Infinity
+          ? '+Infinity'
+          : value === -Infinity
+            ? '-Infinity'
+            : Object.is(value, -0)
+              ? '-0'
+              : String(value);
+      return `number:${encoded.length}:${encoded};`;
+    }
+    case 'bigint': {
+      const encoded = value.toString();
+      return `bigint:${encoded.length}:${encoded};`;
+    }
+    case 'string':
+      return `string:${value.length}:${value};`;
+    case 'function':
+    case 'symbol':
+      throw new TypeError(`Unsupported fingerprint value: ${typeof value}`);
+    default:
+      break;
+  }
+
+  if (ancestors.has(value)) {
+    throw new TypeError('Cannot fingerprint cyclic request data');
+  }
+  ancestors.add(value);
+
+  let encoded;
+  if (Array.isArray(value)) {
+    const entries = [];
+    for (let index = 0; index < value.length; index += 1) {
+      entries.push(Object.prototype.hasOwnProperty.call(value, index)
+        ? encodeFingerprintValue(value[index], ancestors)
+        : 'array-hole;');
+    }
+    encoded = `array:${value.length}:[${entries.join('')}]`;
+  } else if (value instanceof Date) {
+    const date = value.toISOString();
+    encoded = `date:${date.length}:${date};`;
+  } else {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      ancestors.delete(value);
+      throw new TypeError('Unsupported request object type');
+    }
+    const keys = Object.keys(value).sort();
+    const entries = keys.map((key) => (
+      `${encodeFingerprintValue(key, ancestors)}${encodeFingerprintValue(value[key], ancestors)}`
+    ));
+    encoded = `object:${keys.length}:{${entries.join('')}}`;
+  }
+
+  ancestors.delete(value);
+  return encoded;
+}
+
+const normalizeModeledTextDefault = (value) => value === null || value === undefined || value === '' ? null : value;
+
+const normalizeRoundTripEntry = (entry, { contentType = false } = {}) => {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  const normalized = cloneDeep(entry);
+  delete normalized.uid;
+  normalized.description = normalizeModeledTextDefault(normalized.description);
+  if (contentType) normalized.contentType = normalizeModeledTextDefault(normalized.contentType);
+  if (normalized.enabled === null || normalized.enabled === undefined) normalized.enabled = true;
+  return normalized;
+};
+
+const normalizeRoundTripList = (value, options) => (
+  Array.isArray(value) ? value.map((entry) => normalizeRoundTripEntry(entry, options)) : []
+);
+
+const normalizeRoundTripAuth = (auth) => {
+  const mode = auth?.mode || 'none';
+  const activeKeyByMode = {
+    'awsv4': 'awsv4',
+    'basic': 'basic',
+    'bearer': 'bearer',
+    'digest': 'digest',
+    'ntlm': 'ntlm',
+    'oauth1': 'oauth1',
+    'oauth2': 'oauth2',
+    'wsse': 'wsse',
+    'apikey': 'apikey',
+    'akamai-edgegrid': 'akamaiEdgegrid'
+  };
+  const activeKey = activeKeyByMode[mode];
+  if (!activeKey) return { mode };
+
+  const activeConfig = cloneDeep(auth?.[activeKey] || {});
+  Object.keys(activeConfig).forEach((key) => {
+    if (activeConfig[key] === null || activeConfig[key] === undefined || activeConfig[key] === '') {
+      delete activeConfig[key];
+    }
+  });
+  return Object.keys(activeConfig).length ? { mode, [activeKey]: activeConfig } : { mode };
+};
+
+const ROUND_TRIP_BODY_BRANCHES = [
+  'json',
+  'text',
+  'xml',
+  'sparql',
+  'formUrlEncoded',
+  'multipartForm',
+  'graphql',
+  'file',
+  'grpc',
+  'ws'
+];
+
+const normalizeRoundTripGraphqlBody = (value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return normalizeModeledTextDefault(value);
+  }
+
+  const normalized = cloneDeep(value);
+  normalized.query = normalizeModeledTextDefault(normalized.query);
+  normalized.variables = normalizeModeledTextDefault(normalized.variables);
+  return Object.values(normalized).every((entry) => entry === null) ? null : normalized;
+};
+
+const normalizeRoundTripBodyBranch = (branch, value) => {
+  if (branch === 'multipartForm' || branch === 'file') {
+    return normalizeRoundTripList(value, { contentType: true });
+  }
+  if (['formUrlEncoded', 'grpc', 'ws'].includes(branch)) {
+    return normalizeRoundTripList(value);
+  }
+  if (branch === 'graphql') {
+    return normalizeRoundTripGraphqlBody(value);
+  }
+  return normalizeModeledTextDefault(value);
+};
+
+const isDefaultRoundTripBodyBranch = (value) => (
+  value === null || (Array.isArray(value) && value.length === 0)
+);
+
+const normalizeRoundTripBody = (body) => {
+  const mode = body?.mode || 'none';
+  const normalized = { mode };
+
+  ROUND_TRIP_BODY_BRANCHES.forEach((branch) => {
+    const value = normalizeRoundTripBodyBranch(branch, body?.[branch]);
+    // Inactive editor/serializer defaults are noise, but populated inactive
+    // branches must survive the projection so lossy conversions are rejected.
+    if (branch === mode || !isDefaultRoundTripBodyBranch(value)) {
+      normalized[branch] = value;
+    }
+  });
+
+  return normalized;
+};
+
+const normalizeRoundTripSettings = (settings, type, canonicalizeDefaults) => {
+  const normalized = settings && typeof settings === 'object' ? cloneDeep(settings) : {};
+  if (!canonicalizeDefaults) return normalized;
+
+  if (type === 'http-request' || type === 'graphql-request') {
+    return {
+      ...normalized,
+      encodeUrl: normalized.encodeUrl ?? true,
+      timeout: normalized.timeout ?? 0,
+      followRedirects: normalized.followRedirects ?? true,
+      maxRedirects: normalized.maxRedirects ?? 5,
+      forwardAuthorizationHeader: normalized.forwardAuthorizationHeader ?? true
+    };
+  }
+  if (type === 'ws-request' || type === 'grpc-request') {
+    return { ...normalized, timeout: normalized.timeout ?? 0 };
+  }
+  return normalized;
+};
+
+const normalizeRoundTripExample = (example, requestType) => {
+  const normalized = cloneDeep(example || {});
+  deleteUidsInItem(normalized);
+  const request = normalized.request
+    ? {
+        url: normalized.request.url ?? '',
+        method: normalized.request.method || 'GET',
+        headers: normalizeRoundTripList(normalized.request.headers),
+        params: normalizeRoundTripList(normalized.request.params),
+        body: normalizeRoundTripBody(normalized.request.body)
+      }
+    : null;
+  const response = normalized.response
+    ? {
+        status: normalized.response.status ?? null,
+        statusText: normalizeModeledTextDefault(normalized.response.statusText),
+        headers: normalizeRoundTripList(normalized.response.headers),
+        body: normalized.response.body
+          ? {
+              type: normalized.response.body.type || 'text',
+              content: normalized.response.body.content ?? ''
+            }
+          : null
+      }
+    : null;
+
+  return {
+    name: normalized.name,
+    type: normalized.type || requestType,
+    description: normalizeModeledTextDefault(normalized.description),
+    request,
+    response
+  };
+};
+
+function normalizeTransformedFileModeItem(
+  transformed,
+  format,
+  { canonicalizeSerializerDefaults = format === 'yml' } = {}
+) {
+  const normalized = cloneDeep(transformed);
+  deleteUidsInItem(normalized);
+  normalized.description = normalizeModeledTextDefault(normalized.description);
+  normalized.tags = Array.isArray(normalized.tags) ? normalized.tags : [];
+  normalized.settings = normalizeRoundTripSettings(
+    normalized.settings,
+    normalized.type,
+    canonicalizeSerializerDefaults
+  );
+
+  if (normalized.type === 'app') {
+    normalized.app = { code: normalized.app?.code || '' };
+    return normalized;
+  }
+
+  normalized.examples = Array.isArray(normalized.examples)
+    ? normalized.examples.map((example) => normalizeRoundTripExample(example, normalized.type))
+    : [];
+  normalized.app = normalized.app?.enabled === true || normalized.app?.code
+    ? { code: normalizeModeledTextDefault(normalized.app?.code), enabled: normalized.app?.enabled === true }
+    : null;
+  normalized.request = normalized.request || {};
+  normalized.request.url = normalized.request.url ?? '';
+  normalized.request.params = normalizeRoundTripList(normalized.request.params);
+  normalized.request.headers = normalizeRoundTripList(normalized.request.headers);
+  normalized.request.auth = normalizeRoundTripAuth(normalized.request.auth);
+  normalized.request.body = normalizeRoundTripBody(normalized.request.body);
+  normalized.request.script = {
+    req: normalizeModeledTextDefault(normalized.request.script?.req),
+    res: normalizeModeledTextDefault(normalized.request.script?.res)
+  };
+  normalized.request.vars = {
+    req: normalizeRoundTripList(normalized.request.vars?.req),
+    res: normalizeRoundTripList(normalized.request.vars?.res)
+  };
+  normalized.request.assertions = normalizeRoundTripList(normalized.request.assertions);
+  normalized.request.tests = normalizeModeledTextDefault(normalized.request.tests);
+  normalized.request.docs = normalizeModeledTextDefault(normalized.request.docs);
+  if ('protoPath' in normalized.request) {
+    normalized.request.protoPath = normalizeModeledTextDefault(normalized.request.protoPath);
+  }
+  return normalized;
+}
+
+const normalizeFileModeRoundTripItem = (item, format) => normalizeTransformedFileModeItem(
+  transformRequestToSaveToFilesystem(item, { allowPotentiallyLossyRaw: true }),
+  format
+);
+
+export const areRequestFileModeRoundTripItemsEquivalent = (expected, roundTrip, format) => {
+  try {
+    return encodeFingerprintValue(normalizeFileModeRoundTripItem(expected, format))
+      === encodeFingerprintValue(normalizeFileModeRoundTripItem(roundTrip, format));
+  } catch {
+    return false;
+  }
+};
+
+// Redux/Immer replaces request/app references for semantic edits, so caching by
+// that reference avoids repeatedly serializing large bodies during render checks.
+const fileModeFingerprintCache = new WeakMap();
+
+const getRequestFileModeFingerprints = (item) => {
+  if (!item || (!isItemARequest(item) && item.type !== 'app')) return null;
+
+  try {
+    const activeItem = item.draft || item;
+    const cacheKey = activeItem.request || activeItem.app || activeItem;
+    const cached = fileModeFingerprintCache.get(cacheKey);
+    if (cached
+      && cached.uid === activeItem.uid
+      && cached.type === activeItem.type
+      && cached.name === activeItem.name
+      && cached.description === activeItem.description
+      && cached.seq === activeItem.seq
+      && cached.settings === activeItem.settings
+      && cached.tags === activeItem.tags
+      && cached.examples === activeItem.examples
+      && cached.app === activeItem.app) {
+      return cached;
+    }
+
+    // Runtime UIDs are rehydrated independently of the on-disk request and must not
+    // invalidate raw content that still represents the same serialized structure.
+    const transformedItem = transformRequestToSaveToFilesystem(item, { allowPotentiallyLossyRaw: true });
+    const fingerprints = {
+      uid: activeItem.uid,
+      type: activeItem.type,
+      name: activeItem.name,
+      description: activeItem.description,
+      seq: activeItem.seq,
+      settings: activeItem.settings,
+      tags: activeItem.tags,
+      examples: activeItem.examples,
+      app: activeItem.app,
+      fingerprint: getTransformedFileModeFingerprint(transformedItem),
+      contentFingerprint: getTransformedFileModeFingerprint(transformedItem, { excludeMetadata: true })
+    };
+    fileModeFingerprintCache.set(cacheKey, fingerprints);
+    return fingerprints;
+  } catch {
+    return null;
+  }
+};
+
+export const getRequestFileModeFingerprint = (item) => (
+  getRequestFileModeFingerprints(item)?.fingerprint || null
+);
+
+export const getRequestFileModeContentFingerprint = (item) => (
+  getRequestFileModeFingerprints(item)?.contentFingerprint || null
+);
+
+export const needsRequestFileModeMaterialization = (item) => {
+  if (!item) return false;
+  const activeItem = item.draft || item;
+  if (activeItem.rawIsTransientBootstrap) return true;
+  if (!item.draft) return false;
+  if (!isItemARequest(item) && item.type !== 'app') return false;
+
+  if (isDuplicateRawMetadataDetached(item)) {
+    const contentFingerprint = getRequestFileModeContentFingerprint(item);
+    const rawContentFingerprint = activeItem.rawStructuredContentFingerprint
+      ?? item.rawStructuredContentFingerprint;
+    return !contentFingerprint || rawContentFingerprint !== contentFingerprint;
+  }
+
+  const fingerprint = getRequestFileModeFingerprint(item);
+  if (!fingerprint) return true;
+  if (typeof activeItem.rawStructuredFingerprint === 'string') {
+    return activeItem.rawStructuredFingerprint !== fingerprint;
+  }
+  return hasStructuredRequestChanges(item);
+};
+
+export const hasCurrentRequestFileModeRaw = (item) => {
+  const activeItem = item?.draft || item;
+  if (typeof activeItem?.raw !== 'string' || activeItem.rawIsTransientBootstrap) return false;
+  if (isDuplicateRawMetadataDetached(item)) {
+    const rawContentFingerprint = activeItem.rawStructuredContentFingerprint
+      ?? item.rawStructuredContentFingerprint;
+    const contentFingerprint = getRequestFileModeContentFingerprint(item);
+    return Boolean(contentFingerprint && rawContentFingerprint === contentFingerprint);
+  }
+  if (typeof activeItem?.rawStructuredFingerprint !== 'string') return false;
+  const fingerprint = getRequestFileModeFingerprint(item);
+  return Boolean(fingerprint && activeItem.rawStructuredFingerprint === fingerprint);
+};
+
 /**
  * Check if a specific example has unsaved changes
  * This function compares the example data between the original item and its draft
@@ -1166,22 +1727,20 @@ export const hasExampleChanges = (_item, exampleUid) => {
     return false;
   }
 
-  const item = cloneDeep(_item);
-  deleteUidsInItem(item);
-
-  // Get the original example from the saved item
-  const originalExample = item.examples?.find((ex) => ex.uid === exampleUid);
+  // Locate the examples before removing runtime UIDs; the UID is the lookup key.
+  const originalExample = cloneDeep(_item.examples?.find((ex) => ex.uid === exampleUid));
   if (!originalExample) {
     return false;
   }
 
-  // Get the draft example from the draft item
-  const draftExample = item.draft.examples?.find((ex) => ex.uid === exampleUid);
+  const draftExample = cloneDeep(_item.draft.examples?.find((ex) => ex.uid === exampleUid));
   if (!draftExample) {
     return false;
   }
 
-  // Compare the examples (excluding any internal metadata)
+  deleteUidsInItem({ examples: [originalExample] });
+  deleteUidsInItem({ examples: [draftExample] });
+
   return !isEqual(originalExample, draftExample);
 };
 
@@ -1508,7 +2067,7 @@ export const getFormattedCollectionOauth2Credentials = ({ oauth2Credentials = []
 // item sequence utils - START
 
 export const resetSequencesInFolder = (folderItems) => {
-  const items = folderItems;
+  const items = folderItems.filter((item) => !item.isTransient);
   const sortedItems = sortByNameThenSequence(items);
   return sortedItems.map((item, index) => {
     item.seq = index + 1;
@@ -1640,6 +2199,7 @@ export const getUniqueTagsFromItems = (items = []) => {
   const allTags = new Set();
   const getTags = (items) => {
     items.forEach((item) => {
+      if (item.isTransient) return;
       if (isItemARequest(item)) {
         const tags = item.draft ? get(item, 'draft.tags', []) : get(item, 'tags', []);
         tags.forEach((tag) => allTags.add(tag));

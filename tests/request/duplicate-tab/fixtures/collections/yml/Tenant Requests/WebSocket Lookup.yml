@@ -1,0 +1,16 @@
+info:
+  name: WebSocket Lookup
+  type: websocket
+  seq: 4
+
+websocket:
+  url: ws://localhost:8081
+  auth: inherit
+  message:
+    - title: message 1
+      message:
+        type: json
+        data: |-
+          {
+            "action": "lookup"
+          }

@@ -1266,6 +1266,65 @@ const sem = grammar.createSemantics().addAttribute('ast', {
   }
 });
 
+const metadataSem = grammar.createSemantics().addOperation('metadataRanges', {
+  BruFile(tags) {
+    const results = _.flattenDeep(tags.metadataRanges());
+    const blocks = results.filter((result) => result?.kind === 'meta');
+    return blocks.length > 0 ? { blocks } : null;
+  },
+  meta(_keyword, dictionary) {
+    return { ...dictionary.metadataRanges(), kind: 'meta' };
+  },
+  dictionary(_leadingSpaces, _open, _innerSpaces, pairlist, _close) {
+    const pairs = _.flattenDeep(pairlist.metadataRanges()).filter((result) => result?.kind === 'pair');
+    return {
+      closeOffset: this.source.endIdx - 1,
+      pairs
+    };
+  },
+  pairlist(_leadingNewlines, pair, _separators, rest, _trailingSpaces) {
+    return [pair.metadataRanges(), rest.metadataRanges()];
+  },
+  pair(_leadingSpaces, _annotations, _keyIndent, key, _beforeColon, _colon, _afterColon, value, _trailingSpaces) {
+    const keySource = key.sourceString;
+    const normalizedKey = keySource.startsWith('"') && keySource.endsWith('"')
+      ? keySource.slice(1, -1).replace(/\\"/g, '"')
+      : keySource;
+    return {
+      kind: 'pair',
+      key: normalizedKey,
+      keyStart: key.source.startIdx,
+      valueStart: value.source.startIdx,
+      valueEnd: value.source.endIdx
+    };
+  },
+  _iter(...elements) {
+    return elements.map((element) => element.metadataRanges());
+  },
+  _nonterminal(...children) {
+    const results = children.map((child) => child.metadataRanges()).filter(Boolean);
+    if (results.length === 0) return null;
+    return results.length === 1 ? results[0] : results;
+  },
+  _terminal() {
+    return null;
+  }
+});
+
+const getRequestMetadataRanges = (input) => {
+  const match = grammar.match(input);
+  if (!match.succeeded()) {
+    throw new Error(match.message);
+  }
+
+  const metadata = metadataSem(match).metadataRanges();
+  if (!metadata) {
+    throw new Error('No meta block found in request');
+  }
+
+  return metadata;
+};
+
 const parser = (input) => {
   const match = grammar.match(input);
 
@@ -1277,5 +1336,7 @@ const parser = (input) => {
     throw new Error(match.message);
   }
 };
+
+parser.getRequestMetadataRanges = getRequestMetadataRanges;
 
 module.exports = parser;

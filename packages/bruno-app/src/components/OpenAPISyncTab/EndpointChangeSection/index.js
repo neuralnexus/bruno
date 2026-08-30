@@ -1,7 +1,7 @@
 import React from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { IconChevronRight } from '@tabler/icons';
-import { toggleSectionExpanded } from 'providers/ReduxStore/slices/openapi-sync';
+import { selectOpenAPISyncScopeKey, toggleSectionExpanded } from 'providers/ReduxStore/slices/openapi-sync';
 
 /**
  * Collapsible section container for endpoint lists.
@@ -34,9 +34,10 @@ const EndpointChangeSection = ({
   sectionKey
 }) => {
   const dispatch = useDispatch();
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collectionUid));
   const reduxExpanded = useSelector((state) => {
     if (!collectionUid || !sectionKey) return undefined;
-    return state.openapiSync?.tabUiState?.[collectionUid]?.expandedSections?.[sectionKey];
+    return state.openapiSync?.tabUiState?.[scopeKey]?.expandedSections?.[sectionKey];
   });
   const isExpanded = reduxExpanded !== undefined ? reduxExpanded : defaultExpanded;
 
@@ -50,14 +51,14 @@ const EndpointChangeSection = ({
         tabIndex={0}
         onClick={() => {
           if (collectionUid && sectionKey) {
-            dispatch(toggleSectionExpanded({ collectionUid, sectionKey }));
+            dispatch(toggleSectionExpanded({ scopeKey, sectionKey }));
           }
         }}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             if (collectionUid && sectionKey) {
-              dispatch(toggleSectionExpanded({ collectionUid, sectionKey }));
+              dispatch(toggleSectionExpanded({ scopeKey, sectionKey }));
             }
           }
         }}

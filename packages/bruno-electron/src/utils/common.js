@@ -2,7 +2,7 @@ const { customAlphabet } = require('nanoid');
 const iconv = require('iconv-lite');
 const { cloneDeep } = require('lodash');
 const { formatMultipartData } = require('./form-data');
-const { isFormData } = require('@usebruno/common').utils;
+const { generateCollectionUid, isFormData, isPathUid, normalizePathForUid } = require('@usebruno/common').utils;
 
 // a customized version of nanoid without using _ and -
 const uuid = () => {
@@ -167,6 +167,9 @@ module.exports = {
   safeParseJSON,
   simpleHash,
   generateUidBasedOnHash,
+  generateCollectionUid,
+  isPathUid,
+  normalizePathForUid,
   flattenDataForDotNotation,
   parseDataFromResponse,
   parseDataFromRequest,

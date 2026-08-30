@@ -4,8 +4,10 @@ import { Page } from '../../../../playwright';
  * Locators for the sidebar (collections tree) section.
  */
 export const buildSidebarLocators = (page: Page) => {
-  const collectionRow = (name: string) => page.getByTestId('sidebar-collection-row').filter({ hasText: name });
-  const itemRow = (name: string) => page.getByTestId('sidebar-collection-item-row').filter({ hasText: name });
+  const collectionRows = () => page.getByTestId('sidebar-collection-row');
+  const itemRows = () => page.getByTestId('sidebar-collection-item-row');
+  const collectionRow = (name: string) => collectionRows().filter({ hasText: name });
+  const itemRow = (name: string) => itemRows().filter({ hasText: name });
 
   return {
     collectionsContainer: () => page.getByTestId('collections'),
@@ -21,6 +23,8 @@ export const buildSidebarLocators = (page: Page) => {
       return folderWrapper.locator('.collection-item-name').filter({ hasText: requestName });
     },
     closeAllCollectionsButton: () => page.getByTestId('collections-header-actions-menu-close-all'),
+    collectionRows,
+    itemRows,
     collectionRow,
     itemRow,
     // The "..." menu on a sidebar row. `type` picks the row and the testid prefix:

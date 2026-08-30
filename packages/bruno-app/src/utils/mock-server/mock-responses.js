@@ -312,6 +312,7 @@ export const collectCollectionExamples = (collection) => {
 
   const walk = (items = []) => {
     for (const item of items) {
+      if (item.isTransient) continue;
       if (item.type === 'http-request' && item.examples?.length) {
         for (const example of item.examples) {
           examples.push({

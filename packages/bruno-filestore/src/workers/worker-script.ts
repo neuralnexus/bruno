@@ -60,7 +60,6 @@ parentPort?.on('message', async (message: WorkerMessage) => {
     const result = runTask(taskType, data, format);
     parentPort?.postMessage(result);
   } catch (error: any) {
-    console.error('Worker error:', error);
     parentPort?.postMessage({ error: error?.message });
   }
 });

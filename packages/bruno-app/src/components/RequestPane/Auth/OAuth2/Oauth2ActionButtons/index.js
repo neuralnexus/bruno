@@ -4,7 +4,14 @@ import toast from 'react-hot-toast';
 import { cloneDeep, find, get } from 'lodash';
 import { IconLoader2, IconX } from '@tabler/icons';
 import { interpolate } from '@usebruno/common';
-import { fetchOauth2Credentials, clearOauth2Cache, refreshOauth2Credentials, cancelOauth2AuthorizationRequest, isOauth2AuthorizationRequestInProgress } from 'providers/ReduxStore/slices/collections/actions';
+import {
+  OAUTH2_REQUEST_DISCARDED,
+  fetchOauth2Credentials,
+  clearOauth2Cache,
+  refreshOauth2Credentials,
+  cancelOauth2AuthorizationRequest,
+  isOauth2AuthorizationRequestInProgress
+} from 'providers/ReduxStore/slices/collections/actions';
 import { responseReceived } from 'providers/ReduxStore/slices/collections';
 import { updateResponsePaneTab } from 'providers/ReduxStore/slices/tabs';
 import { getAllVariables } from 'utils/collections/index';
@@ -73,6 +80,7 @@ const Oauth2ActionButtons = ({ item, request, collection, url: accessTokenUrl, c
         collection,
         forceGetToken: true
       }));
+      if (result === OAUTH2_REQUEST_DISCARDED) return;
 
       // Check if the result contains error or if access_token is missing
       if (!result || !result.access_token) {
@@ -112,8 +120,8 @@ const Oauth2ActionButtons = ({ item, request, collection, url: accessTokenUrl, c
         collection,
         forceGetToken: true
       }));
-
       toggleRefreshingToken(false);
+      if (result === OAUTH2_REQUEST_DISCARDED) return;
 
       // Check if the result contains error or if access_token is missing
       if (!result || !result.access_token) {

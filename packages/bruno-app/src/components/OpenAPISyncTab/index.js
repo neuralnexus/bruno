@@ -1,8 +1,8 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useLayoutEffect } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { v4 as uuid } from 'uuid';
 import { addTab } from 'providers/ReduxStore/slices/tabs';
-import { setTabUiState } from 'providers/ReduxStore/slices/openapi-sync';
+import { selectOpenAPISyncScopeKey, setTabUiState } from 'providers/ReduxStore/slices/openapi-sync';
 import ResponsiveTabs from 'ui/ResponsiveTabs';
 import StyledWrapper from './StyledWrapper';
 import OpenAPISyncHeader from './OpenAPISyncHeader';
@@ -13,6 +13,8 @@ import ConnectionSettingsModal from './ConnectionSettingsModal';
 import DisconnectSyncModal from './DisconnectSyncModal';
 import OverviewSection from './OverviewSection';
 import useOpenAPISync from './hooks/useOpenAPISync';
+import useScopeGeneration from './hooks/useScopeGeneration/index';
+import { normalizePath } from 'utils/common/path';
 
 const OpenAPISyncTab = ({ collection }) => {
   const {
@@ -34,8 +36,11 @@ const OpenAPISyncTab = ({ collection }) => {
   } = useOpenAPISync(collection);
 
   const dispatch = useDispatch();
+  const scopeKey = useSelector((state) => selectOpenAPISyncScopeKey(state, collection.uid));
   const openApiSyncConfig = collection?.brunoConfig?.openapi?.[0];
   const isConfigured = !!openApiSyncConfig?.sourceUrl;
+  const scopeIdentity = `${scopeKey || ''}::${normalizePath(collection.pathname || '')}`;
+  const { captureScopeGeneration, isScopeGenerationCurrent } = useScopeGeneration(scopeIdentity);
 
   const handleViewSpec = () => {
     dispatch(addTab({
@@ -45,12 +50,28 @@ const OpenAPISyncTab = ({ collection }) => {
     }));
   };
 
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [showDisconnectModal, setShowDisconnectModal] = useState(false);
-  const activeTab = useSelector((state) => state.openapiSync?.tabUiState?.[collection.uid]?.activeTab) || 'overview';
+  const [settingsModalGeneration, setSettingsModalGeneration] = useState(null);
+  const [disconnectModalGeneration, setDisconnectModalGeneration] = useState(null);
+  const showSettingsModal = isScopeGenerationCurrent(settingsModalGeneration);
+  const showDisconnectModal = isScopeGenerationCurrent(disconnectModalGeneration);
+
+  useLayoutEffect(() => {
+    setSettingsModalGeneration(null);
+    setDisconnectModalGeneration(null);
+  }, [scopeIdentity]);
+
+  const openSettingsModal = () => {
+    const generation = captureScopeGeneration();
+    if (generation !== null) setSettingsModalGeneration(generation);
+  };
+  const openDisconnectModal = () => {
+    const generation = captureScopeGeneration();
+    if (generation !== null) setDisconnectModalGeneration(generation);
+  };
+  const activeTab = useSelector((state) => state.openapiSync?.tabUiState?.[scopeKey]?.activeTab) || 'overview';
   const setActiveTab = useCallback((tab) => {
-    dispatch(setTabUiState({ collectionUid: collection.uid, activeTab: tab }));
-  }, [dispatch, collection.uid]);
+    dispatch(setTabUiState({ scopeKey, activeTab: tab }));
+  }, [dispatch, scopeKey]);
 
   const hasDriftData = collectionDrift && !collectionDrift.noStoredSpec;
   const collectionChangesCount = hasDriftData
@@ -107,8 +128,8 @@ const OpenAPISyncTab = ({ collection }) => {
               sourceUrl={sourceUrl}
               syncStatus={syncStatus}
               onViewSpec={handleViewSpec}
-              onOpenSettings={() => setShowSettingsModal(true)}
-              onOpenDisconnect={() => setShowDisconnectModal(true)}
+              onOpenSettings={openSettingsModal}
+              onOpenDisconnect={openDisconnectModal}
               onCheck={checkForUpdates}
               isLoading={isLoading}
             />
@@ -129,7 +150,7 @@ const OpenAPISyncTab = ({ collection }) => {
                   remoteDrift={remoteDrift}
                   onTabSelect={setActiveTab}
                   error={error}
-                  onOpenSettings={() => setShowSettingsModal(true)}
+                  onOpenSettings={openSettingsModal}
                 />
               </div>
             )}
@@ -165,7 +186,7 @@ const OpenAPISyncTab = ({ collection }) => {
                   collectionDrift={collectionDrift}
                   remoteDrift={remoteDrift}
                   onCheck={checkForUpdates}
-                  onOpenSettings={() => setShowSettingsModal(true)}
+                  onOpenSettings={openSettingsModal}
                 />
               </div>
             )}
@@ -180,20 +201,31 @@ const OpenAPISyncTab = ({ collection }) => {
           sourceUrl={sourceUrl}
           onSave={handleSaveSettings}
           onDisconnect={() => {
-            setShowSettingsModal(false);
-            setShowDisconnectModal(true);
+            if (!isScopeGenerationCurrent(settingsModalGeneration)) return;
+            setSettingsModalGeneration(null);
+            openDisconnectModal();
           }}
-          onClose={() => setShowSettingsModal(false)}
+          onClose={() => {
+            if (isScopeGenerationCurrent(settingsModalGeneration)) {
+              setSettingsModalGeneration(null);
+            }
+          }}
         />
       )}
 
       {showDisconnectModal && (
         <DisconnectSyncModal
           onConfirm={() => {
-            setShowDisconnectModal(false);
+            const generation = disconnectModalGeneration;
+            if (!isScopeGenerationCurrent(generation)) return;
+            setDisconnectModalGeneration(null);
             handleDisconnect();
           }}
-          onClose={() => setShowDisconnectModal(false)}
+          onClose={() => {
+            if (isScopeGenerationCurrent(disconnectModalGeneration)) {
+              setDisconnectModalGeneration(null);
+            }
+          }}
         />
       )}
     </StyledWrapper>

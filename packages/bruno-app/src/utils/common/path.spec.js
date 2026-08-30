@@ -6,7 +6,15 @@ jest.mock('platform', () => ({
 }));
 
 import path from 'path';
-import { getRelativePath, getBasename, getAbsoluteFilePath, getRelativePathWithinBasePath, isPathExternalToBasePath } from './path';
+import {
+  areFileSystemPathsEqual,
+  getRelativePath,
+  getBasename,
+  getAbsoluteFilePath,
+  getRelativePathWithinBasePath,
+  isPathWithinBasePath,
+  isPathExternalToBasePath
+} from './path';
 
 describe('Path Utilities - Unix Platform', () => {
   describe('getRelativePath', () => {
@@ -223,6 +231,32 @@ describe('Path Utilities - Unix Platform', () => {
       expect(isPathExternalToBasePath('', '/users/john/workspace/api')).toBe(false);
       expect(isPathExternalToBasePath('/users/john/workspace', '')).toBe(false);
       expect(isPathExternalToBasePath(undefined, undefined)).toBe(false);
+    });
+  });
+
+  describe('isPathWithinBasePath', () => {
+    it('uses path boundaries instead of matching sibling prefixes', () => {
+      expect(isPathWithinBasePath('/tmp/bruno-transient', '/tmp/bruno-transient/request.bru')).toBe(true);
+      expect(isPathWithinBasePath('/tmp/bruno-transient', '/tmp/bruno-transient-copy/request.bru')).toBe(false);
+    });
+
+    it('preserves case-sensitive Unix containment', () => {
+      expect(isPathWithinBasePath('/tmp/Bruno', '/tmp/bruno/request.bru')).toBe(false);
+    });
+  });
+
+  describe('filesystem path identity', () => {
+    it.each([
+      ['\\\\?\\C:\\Users\\Alice\\Collections\\Demo', 'c:/users/alice/collections/demo/'],
+      ['\\\\?\\UNC\\Server\\Share\\Demo', '//server/share/demo/'],
+      ['C:\\Workspace\\Other\\..\\Demo', 'c:/workspace/demo']
+    ])('matches the Windows alias %s', (left, right) => {
+      expect(areFileSystemPathsEqual(left, right)).toBe(true);
+    });
+
+    it('does not case-fold or reinterpret literal separators in POSIX paths', () => {
+      expect(areFileSystemPathsEqual('/Workspace/Demo', '/workspace/demo')).toBe(false);
+      expect(areFileSystemPathsEqual('/workspace/demo\\draft', '/workspace/demo/draft')).toBe(false);
     });
   });
 

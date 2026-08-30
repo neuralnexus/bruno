@@ -136,6 +136,11 @@ const RemoveCollectionsModal = ({ collectionUids, onClose }) => {
 
   const handleSave = async () => {
     try {
+      if (allDrafts.requestDrafts.some((draft) => draft.isTransient)) {
+        toast.error('Please save or discard transient requests first');
+        return;
+      }
+
       const savePromises = [];
 
       // Save all collection drafts

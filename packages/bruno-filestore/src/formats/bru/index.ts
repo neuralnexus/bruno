@@ -12,6 +12,10 @@ import { getOauth2AdditionalParameters } from './utils/oauth2-additional-params'
 export const parseBruRequest = (data: string | any, parsed: boolean = false): any => {
   try {
     const json = parsed ? data : bruToJsonV2(data);
+    // meta is an open dictionary in the existing v2 grammar. Keep this as a
+    // read-only shim; the writer below rejects values that older readers drop.
+    // Marker-like strings remain ordinary literal text.
+    const description = _.get(json, 'meta.description');
 
     if (_.get(json, 'meta.type') === 'app') {
       const seq = _.get(json, 'meta.seq');
@@ -19,6 +23,7 @@ export const parseBruRequest = (data: string | any, parsed: boolean = false): an
       return {
         type: 'app',
         name: _.get(json, 'meta.name'),
+        ...(_.isString(description) && description.trim().length ? { description } : {}),
         seq: !_.isNaN(seq) ? Number(seq) : 1,
         tags: Array.isArray(tags) ? tags : [],
         settings: _.get(json, 'settings', {}),
@@ -61,6 +66,7 @@ export const parseBruRequest = (data: string | any, parsed: boolean = false): an
     const transformedJson = {
       type: requestType,
       name: _.get(json, 'meta.name'),
+      ...(_.isString(description) && description.trim().length ? { description } : {}),
       seq: !_.isNaN(sequence) ? Number(sequence) : 1,
       settings: _.get(json, 'settings', {}),
       app,
@@ -131,13 +137,20 @@ export const parseBruRequest = (data: string | any, parsed: boolean = false): an
     }
     return transformedJson;
   } catch (error) {
-    console.log('parseBruRequest error', error);
     throw error;
   }
 };
 
 export const stringifyBruRequest = (json: any): string => {
   try {
+    const description = _.get(json, 'description');
+    if (_.isString(description) && description.trim().length) {
+      const itemType = _.get(json, 'type') === 'app' ? 'App' : 'Request';
+      throw new Error(
+        `${itemType} descriptions cannot be serialized to BRU because older Bruno versions discard meta.description`
+      );
+    }
+
     // Standalone app item — emit only meta + the app code block.
     if (_.get(json, 'type') === 'app') {
       const seq = _.get(json, 'seq');

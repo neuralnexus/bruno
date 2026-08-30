@@ -1,6 +1,4 @@
 import React, { useMemo, useState } from 'react';
-import filter from 'lodash/filter';
-import each from 'lodash/each';
 import { useDispatch, useSelector } from 'react-redux';
 import { IconAlertTriangle, IconDeviceFloppy } from '@tabler/icons';
 import toast from 'react-hot-toast';
@@ -11,7 +9,8 @@ import {
   saveMultipleRequests,
   saveMultipleCollections,
   saveMultipleFolders,
-  saveEnvironment
+  saveEnvironment,
+  closeTabs
 } from 'providers/ReduxStore/slices/collections/actions';
 import {
   deleteRequestDraft,
@@ -20,19 +19,14 @@ import {
   clearEnvironmentsDraft
 } from 'providers/ReduxStore/slices/collections';
 import { hideMigrateToYmlModal } from 'providers/ReduxStore/slices/collection-migration';
-import {
-  findCollectionByUid,
-  findEnvironmentInCollection,
-  flattenItems,
-  hasRequestChanges,
-  isItemARequest
-} from 'utils/collections';
+import { findCollectionByUid } from 'utils/collections';
 import { pluralizeWord } from 'utils/common';
 import { getInvalidVariableNames } from 'utils/common/variables';
 import { isEnvironmentValidationError } from 'utils/environments';
 import Modal from 'components/Modal';
 import Button from 'ui/Button';
 import StyledWrapper from './StyledWrapper';
+import { collectCollectionDrafts, isRequestOrAppItem } from './utils';
 
 const PHASE_LABELS = {
   parsing: 'Converting files',
@@ -41,56 +35,6 @@ const PHASE_LABELS = {
 };
 
 const MAX_UNSAVED_ITEMS_TO_SHOW = 5;
-
-const collectCollectionDrafts = (collection) => {
-  if (!collection) {
-    return [];
-  }
-
-  const drafts = [];
-
-  if (collection.draft) {
-    drafts.push({
-      type: 'collection',
-      name: collection.name,
-      collectionUid: collection.uid
-    });
-  }
-
-  if (collection.environmentsDraft) {
-    const { environmentUid, variables } = collection.environmentsDraft;
-    const environment = findEnvironmentInCollection(collection, environmentUid);
-    if (environment && variables) {
-      drafts.push({
-        type: 'collection-environment',
-        name: environment.name,
-        environmentUid,
-        variables,
-        collectionUid: collection.uid
-      });
-    }
-  }
-
-  const items = flattenItems(collection.items);
-
-  each(filter(items, (item) => item.type === 'folder' && item.draft), (folder) => {
-    drafts.push({
-      type: 'folder',
-      name: folder.name,
-      folderUid: folder.uid,
-      collectionUid: collection.uid
-    });
-  });
-
-  each(filter(items, (item) => isItemARequest(item) && hasRequestChanges(item)), (item) => {
-    drafts.push({
-      ...item,
-      collectionUid: collection.uid
-    });
-  });
-
-  return drafts;
-};
 
 // Rendered at app level (AppProvider) and driven by the collectionMigration slice: the
 // collection is removed from the store while it migrates, so a modal hosted under the
@@ -165,9 +109,11 @@ const MigrateCollectionToYmlModal = () => {
     }
   };
 
-  const handleDiscardAllDrafts = () => {
+  const handleDiscardAllDrafts = async () => {
     if (isResolvingDrafts) return;
-    collectionDrafts.forEach((draft) => {
+    setIsResolvingDrafts(true);
+    const transientDrafts = collectionDrafts.filter((draft) => isRequestOrAppItem(draft) && draft.isTransient);
+    collectionDrafts.filter((draft) => !draft.isTransient).forEach((draft) => {
       switch (draft.type) {
         case 'collection':
           dispatch(deleteCollectionDraft({ collectionUid: draft.collectionUid }));
@@ -183,8 +129,10 @@ const MigrateCollectionToYmlModal = () => {
           break;
       }
     });
+    await dispatch(closeTabs({ tabUids: transientDrafts.map((draft) => draft.uid) }));
     setShowDraftsStep(false);
     startMigration();
+    setIsResolvingDrafts(false);
   };
 
   const handleSaveAllDrafts = async () => {
@@ -193,7 +141,7 @@ const MigrateCollectionToYmlModal = () => {
     try {
       const collectionLevelDrafts = collectionDrafts.filter((d) => d.type === 'collection');
       const folderDrafts = collectionDrafts.filter((d) => d.type === 'folder');
-      const requestDrafts = collectionDrafts.filter((d) => isItemARequest(d));
+      const requestDrafts = collectionDrafts.filter(isRequestOrAppItem);
       const transientRequestDrafts = requestDrafts.filter((d) => d.isTransient);
       const nonTransientRequestDrafts = requestDrafts.filter((d) => !d.isTransient);
       const environmentDrafts = collectionDrafts.filter((d) => d.type === 'collection-environment');
@@ -259,7 +207,7 @@ const MigrateCollectionToYmlModal = () => {
     dispatch(saveRequest(draft.uid, draft.collectionUid)).catch(() => {});
   };
 
-  const transientRequestDrafts = collectionDrafts.filter((d) => isItemARequest(d) && d.isTransient);
+  const transientRequestDrafts = collectionDrafts.filter((d) => isRequestOrAppItem(d) && d.isTransient);
   const hasBlockingTransients = transientRequestDrafts.length > 0;
 
   const renderDraftLabel = (draft) => {
@@ -270,6 +218,8 @@ const MigrateCollectionToYmlModal = () => {
         return `Folder: ${draft.name}`;
       case 'collection-environment':
         return `Environment: ${draft.name}`;
+      case 'app':
+        return `App: ${draft.filename || draft.name}`;
       default:
         return `Request: ${draft.filename || draft.name}`;
     }

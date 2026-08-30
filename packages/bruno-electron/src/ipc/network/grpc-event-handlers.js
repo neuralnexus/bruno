@@ -12,6 +12,7 @@ const { normalizeAndResolvePath } = require('../../utils/filesystem');
 const { configureRequest } = require('./prepare-grpc-request');
 const { shouldUseProxy } = require('../../utils/proxy-util');
 const { getPacResolver } = require('@usebruno/requests');
+const { resolveRequestProcessEnv } = require('./workspace-context');
 
 // Creating grpcClient at module level so it can be accessed from window-all-closed event
 let grpcClient;
@@ -152,10 +153,11 @@ const registerGrpcEventHandlers = (window) => {
   });
 
   // Start a new gRPC connection
-  ipcMain.handle('grpc:start-connection', async (event, { request, collection, environment, runtimeVariables }) => {
+  ipcMain.handle('grpc:start-connection', async (event, { request, collection, environment, runtimeVariables, workspaceContext }) => {
     try {
+      const { processEnvVars } = resolveRequestProcessEnv(collection.uid, workspaceContext);
       const requestCopy = cloneDeep(request);
-      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables, {});
+      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables, processEnvVars);
 
       const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
       if (!protocolRegex.test(preparedRequest.url)) {
@@ -312,10 +314,11 @@ const registerGrpcEventHandlers = (window) => {
   });
 
   // Load methods from server reflection
-  ipcMain.handle('grpc:load-methods-reflection', async (event, { request, collection, environment, runtimeVariables }) => {
+  ipcMain.handle('grpc:load-methods-reflection', async (event, { request, collection, environment, runtimeVariables, workspaceContext }) => {
     try {
+      const { processEnvVars } = resolveRequestProcessEnv(collection.uid, workspaceContext);
       const requestCopy = cloneDeep(request);
-      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables);
+      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables, processEnvVars);
 
       const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
       if (!protocolRegex.test(preparedRequest.url)) {
@@ -440,10 +443,11 @@ const registerGrpcEventHandlers = (window) => {
   });
 
   // Generate grpcurl command for a request
-  ipcMain.handle('grpc:generate-grpcurl', async (event, { request, collection, environment, runtimeVariables }) => {
+  ipcMain.handle('grpc:generate-grpcurl', async (event, { request, collection, environment, runtimeVariables, workspaceContext }) => {
     try {
+      const { processEnvVars } = resolveRequestProcessEnv(collection.uid, workspaceContext);
       const requestCopy = cloneDeep(request);
-      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables, {});
+      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables, processEnvVars);
 
       const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
       if (!protocolRegex.test(preparedRequest.url)) {

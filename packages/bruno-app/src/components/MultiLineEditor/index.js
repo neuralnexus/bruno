@@ -10,7 +10,7 @@ import {
   captureViewState,
   readPersistedEditorState,
   writePersistedEditorState
-} from 'components/CodeEditor/state-persistence';
+} from 'providers/App/CodeEditorPersistence';
 import StyledWrapper from './StyledWrapper';
 import { setupLinkAware } from 'utils/codemirror/linkAware';
 import { IconEye, IconEyeOff } from '@tabler/icons';

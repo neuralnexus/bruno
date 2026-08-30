@@ -1,4 +1,4 @@
-import path from 'utils/common/path';
+import path, { areFileSystemPathsEqual, getFileSystemPathKey, normalizePath } from 'utils/common/path';
 import {
   createWorkspace,
   removeWorkspace,
@@ -8,10 +8,18 @@ import {
   updateWorkspaceLoadingState,
   setWorkspaceScratchCollection
 } from '../workspaces';
-import { createCollection, openMultipleCollections, openScratchCollectionEvent, mountCollection, hydrateCollectionWithUiStateSnapshot } from '../collections/actions';
+import {
+  createCollection,
+  openMultipleCollections,
+  openScratchCollectionEvent,
+  mountCollection,
+  hydrateCollectionWithUiStateSnapshot,
+  closeTabs,
+  removeCollection as removeCollectionAction
+} from '../collections/actions';
 import { removeCollection, addTransientDirectory, updateCollectionMountStatus, expandCollection, sortCollections } from '../collections';
 import { sanitizeName } from 'utils/common/regex';
-import { clearCollectionState } from '../openapi-sync';
+import { clearCollectionState, getOpenAPISyncScopeKey } from '../openapi-sync';
 import { updateGlobalEnvironments } from '../global-environments';
 import { addTab, restoreTabs } from '../tabs';
 import {
@@ -21,11 +29,15 @@ import {
   clearSnapshotHydrationSession
 } from '../app';
 import { openConsole, closeConsole, setActiveTab as setActiveDevToolsTab, TAB_IDENFIERS as DEVTOOL_TABS } from '../logs';
-import { normalizePath } from 'utils/common/path';
 import { hydrateMockServerInstances } from 'utils/mock-server/mock-server-instances';
 import { hydrateTabs, getActiveTabFromSnapshot, hydrateSnapshotLookups, getCollectionSnapshotFromLookups, WORKSPACE_TAB_UID_SUFFIX_BY_TYPE } from 'utils/snapshot';
 import toast from 'react-hot-toast';
 import { closeAiSidebar } from '../chat';
+import { flattenItems } from 'utils/collections';
+import {
+  advanceWorkspaceSwitchGeneration,
+  getWorkspaceSwitchGeneration
+} from 'providers/ReduxStore/workspace-switch-generation';
 
 const { ipcRenderer } = window;
 let snapshotHydrationTimer = null;
@@ -47,6 +59,15 @@ const clearSnapshotHydrationTimeout = () => {
     clearTimeout(snapshotHydrationTimer);
     snapshotHydrationTimer = null;
   }
+};
+
+const workspaceContainsCollection = (workspace, collectionPathname) => {
+  return Boolean(
+    getFileSystemPathKey(collectionPathname)
+    && workspace?.collections?.some(
+      (workspaceCollection) => areFileSystemPathsEqual(workspaceCollection.path, collectionPathname)
+    )
+  );
 };
 
 const transformCollection = async (collection, type) => {
@@ -136,7 +157,7 @@ export const confirmWorkspaceCreation = (tempWorkspaceUid, workspaceName) => {
     // Clean up the temp workspace's scratch collection after IPC succeeds
     // (doing it before would leave a broken state if the IPC call fails)
     if (tempWorkspace.scratchCollectionUid) {
-      dispatch(removeCollection({ collectionUid: tempWorkspace.scratchCollectionUid }));
+      await dispatch(removeCollectionAction(tempWorkspace.scratchCollectionUid));
     }
 
     // Remove the temporary workspace
@@ -171,7 +192,7 @@ export const cancelWorkspaceCreation = (tempWorkspaceUid) => {
 
     // Clean up the scratch collection if one was mounted
     if (tempWorkspace.scratchCollectionUid) {
-      dispatch(removeCollection({ collectionUid: tempWorkspace.scratchCollectionUid }));
+      await dispatch(removeCollectionAction(tempWorkspace.scratchCollectionUid));
     }
 
     const wasActive = getState().workspaces.activeWorkspaceUid === tempWorkspaceUid;
@@ -319,11 +340,38 @@ export const removeCollectionFromWorkspaceAction = (workspaceUid, collectionPath
         throw new Error('Workspace not found');
       }
 
-      const normalizedCollectionPath = normalizePath(collectionPath);
+      const collectionPathKey = getFileSystemPathKey(collectionPath);
+      const workspaceMembershipsAtStart = new Set(
+        workspacesState.workspaces
+          .filter((item) => workspaceContainsCollection(item, collectionPath))
+          .map((item) => item.uid)
+      );
 
       const collection = collectionsState.collections.find(
-        (c) => normalizePath(c.pathname) === normalizedCollectionPath
+        (candidate) => areFileSystemPathsEqual(candidate.pathname, collectionPath)
       );
+      const workspaceCollection = collection
+        ? workspace.collections?.find((candidate) => areFileSystemPathsEqual(candidate.path, collectionPath))
+        : null;
+
+      if (collection && workspaceCollection) {
+        const openTabUids = getState().tabs.tabs
+          .filter((tab) => tab.collectionUid === collection.uid)
+          .map((tab) => tab.uid);
+        const transientItemUids = flattenItems(collection.items)
+          .filter((item) => item.isTransient)
+          .map((item) => item.uid);
+        await dispatch(closeTabs({
+          tabUids: [...new Set([...openTabUids, ...transientItemUids])],
+          recordRecentlyClosed: false,
+          force: true
+        }));
+
+        const currentCollection = getState().collections.collections.find((item) => item.uid === collection.uid);
+        if (currentCollection && flattenItems(currentCollection.items).some((item) => item.isTransient)) {
+          throw new Error('Failed to clean up transient requests before removing the collection');
+        }
+      }
 
       await ipcRenderer.invoke('renderer:remove-collection-from-workspace',
         workspaceUid,
@@ -331,21 +379,95 @@ export const removeCollectionFromWorkspaceAction = (workspaceUid, collectionPath
         collectionPath,
         { deleteFiles });
 
-      if (collection) {
-        const workspaceCollection = workspace.collections?.find(
-          (wc) => normalizePath(wc.path) === normalizedCollectionPath
+      const stateAfterRemoval = getState();
+      const activeWorkspace = stateAfterRemoval.workspaces.workspaces.find(
+        (item) => item.uid === stateAfterRemoval.workspaces.activeWorkspaceUid
+      );
+      const collectionIsSharedWithActiveWorkspace = activeWorkspace?.uid !== workspaceUid
+        && (
+          workspaceContainsCollection(activeWorkspace, collectionPath)
+          || workspaceMembershipsAtStart.has(activeWorkspace.uid)
         );
 
-        if (workspaceCollection) {
-          dispatch(removeCollection({ collectionUid: collection.uid }));
-          dispatch(clearCollectionState({ collectionUid: collection.uid }));
-        }
+      if (collection && workspaceCollection && !collectionIsSharedWithActiveWorkspace) {
+        dispatch(removeCollection({ collectionUid: collection.uid }));
+        dispatch(clearCollectionState({ scopeKey: getOpenAPISyncScopeKey(workspaceUid, collection.uid) }));
       }
 
       dispatch(removeCollectionFromWorkspace({
         workspaceUid,
         collectionLocation: collectionPath
       }));
+
+      if (collection && collectionIsSharedWithActiveWorkspace) {
+        const activeWorkspaceUid = activeWorkspace.uid;
+        const activeWorkspacePathname = activeWorkspace.pathname || 'default';
+        const remountSwitchGeneration = getWorkspaceSwitchGeneration();
+        const isRemountCurrent = () => {
+          const latestState = getState();
+          const latestActiveWorkspace = latestState.workspaces.workspaces.find(
+            (item) => item.uid === latestState.workspaces.activeWorkspaceUid
+          );
+          const currentCollection = latestState.collections.collections.find(
+            (item) => item.uid === collection.uid
+          );
+          return remountSwitchGeneration === getWorkspaceSwitchGeneration()
+            && latestActiveWorkspace?.uid === activeWorkspaceUid
+            && (
+              workspaceContainsCollection(latestActiveWorkspace, collectionPath)
+              || workspaceMembershipsAtStart.has(latestActiveWorkspace.uid)
+            )
+            && Boolean(currentCollection);
+        };
+
+        dispatch(updateCollectionMountStatus({ collectionUid: collection.uid, mountStatus: 'unmounted' }));
+
+        try {
+          const selectionResult = await ipcRenderer.invoke(
+            'renderer:set-collection-workspace',
+            collection.uid,
+            activeWorkspacePathname
+          );
+          if (!isRemountCurrent()) return true;
+
+          if (selectionResult?.requiresOpen === true) {
+            const openResult = await dispatch(openMultipleCollections([collectionPath], {
+              workspacePath: activeWorkspace.pathname || null,
+              workspaceUid: activeWorkspaceUid,
+              switchGeneration: remountSwitchGeneration,
+              dontSendDisplayErrors: true,
+              silent: true
+            }));
+            if (!isRemountCurrent()) return true;
+            const wasOpened = openResult?.opened?.some(
+              (openedPath) => getFileSystemPathKey(openedPath) === collectionPathKey
+            );
+            if (!wasOpened) throw new Error('Shared collection could not be reopened in the active workspace');
+          } else if (selectionResult?.selected !== true) {
+            throw new Error('Collection workspace selection returned an invalid result');
+          }
+
+          const latestState = getState();
+          const latestActiveWorkspace = latestState.workspaces.workspaces.find(
+            (item) => item.uid === latestState.workspaces.activeWorkspaceUid
+          );
+          const currentCollection = latestState.collections.collections.find(
+            (item) => item.uid === collection.uid
+          );
+
+          if (isRemountCurrent()) {
+            await dispatch(mountCollection({
+              collectionUid: collection.uid,
+              collectionPathname: currentCollection.pathname,
+              brunoConfig: currentCollection.brunoConfig,
+              skipTabRestore: true,
+              workspacePathname: latestActiveWorkspace.pathname || null
+            }));
+          }
+        } catch (error) {
+          console.error('Failed to remount shared collection in the active workspace:', error);
+        }
+      }
 
       return true;
     } catch (error) {
@@ -354,56 +476,142 @@ export const removeCollectionFromWorkspaceAction = (workspaceUid, collectionPath
   };
 };
 
-const loadWorkspaceCollectionsForSwitch = async (dispatch, workspace) => {
-  const openCollectionsFunction = (collectionPaths, workspacePath) => {
-    return dispatch(openMultipleCollections(collectionPaths, { workspacePath, dontSendDisplayErrors: true }));
+const loadWorkspaceCollectionsForSwitch = async (dispatch, getState, workspace, switchGeneration, isCurrent) => {
+  const openCollectionsFunction = (collectionPaths, workspacePath, silent = false) => {
+    return dispatch(openMultipleCollections(collectionPaths, {
+      workspacePath,
+      workspaceUid: workspace.uid,
+      switchGeneration,
+      dontSendDisplayErrors: true,
+      ...(silent ? { silent: true } : {})
+    }));
   };
 
   let updatedWorkspace = null;
-  let openedCollectionPaths = [];
+  const openedCollectionPaths = [];
   const unopenedCollectionPaths = new Set();
 
   try {
-    await dispatch(loadWorkspaceCollections(workspace.uid, true));
-    updatedWorkspace = await dispatch((_, getState) => getState().workspaces.workspaces.find((w) => w.uid === workspace.uid));
+    await dispatch(loadWorkspaceCollections(workspace.uid, true, isCurrent));
+    if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+
+    updatedWorkspace = getState().workspaces.workspaces.find((w) => w.uid === workspace.uid);
 
     if (updatedWorkspace?.collections?.length > 0) {
-      const alreadyOpenCollections = await dispatch((_, getState) =>
-        getState().collections.collections.map((c) => normalizePath(c.pathname))
+      const alreadyOpenCollectionsByPath = new Map(
+        getState().collections.collections
+          .filter((collection) => collection.pathname)
+          .map((collection) => [getFileSystemPathKey(collection.pathname), collection])
       );
 
-      const collectionPaths = updatedWorkspace.collections
+      const workspaceCollectionPaths = updatedWorkspace.collections
         .filter((wc) => !wc.notFoundLocally)
         .map((wc) => wc.path)
-        .filter((p) => p && !alreadyOpenCollections.includes(normalizePath(p)));
+        .filter(Boolean);
 
-      const uniqueCollectionPaths = [...new Map(
-        collectionPaths.map((collectionPath) => [normalizePath(collectionPath), collectionPath])
+      const uniqueWorkspaceCollectionPaths = [...new Map(
+        workspaceCollectionPaths.map((collectionPath) => [getFileSystemPathKey(collectionPath), collectionPath])
       ).values()];
+      const newCollectionPaths = uniqueWorkspaceCollectionPaths.filter(
+        (collectionPath) => !alreadyOpenCollectionsByPath.has(getFileSystemPathKey(collectionPath))
+      );
+      const alreadyOpenCollectionPaths = uniqueWorkspaceCollectionPaths.filter(
+        (collectionPath) => alreadyOpenCollectionsByPath.has(getFileSystemPathKey(collectionPath))
+      );
 
-      if (uniqueCollectionPaths.length > 0) {
-        const openResult = await openCollectionsFunction(uniqueCollectionPaths, updatedWorkspace.pathname);
-        openedCollectionPaths = Array.isArray(openResult?.opened)
-          ? openResult.opened
-          : uniqueCollectionPaths;
+      const recordOpenResult = (openResult, requestedPaths) => {
+        const openedPaths = Array.isArray(openResult?.opened) ? openResult.opened : requestedPaths;
+        openedCollectionPaths.push(...openedPaths);
 
         if (Array.isArray(openResult?.failed) && openResult.failed.length > 0) {
           console.warn('Some workspace collections failed to open during switch:', openResult.failed);
-          openResult.failed.forEach((failure) => unopenedCollectionPaths.add(normalizePath(failure.path)));
+          openResult.failed.forEach((failure) => unopenedCollectionPaths.add(getFileSystemPathKey(failure.path)));
         }
 
         if (Array.isArray(openResult?.invalid) && openResult.invalid.length > 0) {
           console.warn('Some workspace collection paths were invalid during switch:', openResult.invalid);
-          openResult.invalid.forEach((invalidPath) => unopenedCollectionPaths.add(normalizePath(invalidPath)));
+          openResult.invalid.forEach((invalidPath) => unopenedCollectionPaths.add(getFileSystemPathKey(invalidPath)));
+        }
+        return openedPaths;
+      };
+
+      if (newCollectionPaths.length > 0) {
+        const openResult = await openCollectionsFunction(newCollectionPaths, updatedWorkspace.pathname);
+        if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+        recordOpenResult(openResult, newCollectionPaths);
+      }
+
+      if (alreadyOpenCollectionPaths.length > 0) {
+        const collectionPathsRequiringOpen = [];
+
+        for (const collectionPath of alreadyOpenCollectionPaths) {
+          if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+
+          const latestWorkspace = getState().workspaces.workspaces.find((item) => item.uid === workspace.uid);
+          const collection = getState().collections.collections.find(
+            (item) => areFileSystemPathsEqual(item.pathname, collectionPath)
+          );
+          if (!collection || !workspaceContainsCollection(latestWorkspace, collectionPath)) {
+            unopenedCollectionPaths.add(getFileSystemPathKey(collectionPath));
+            continue;
+          }
+
+          const selectionResult = await ipcRenderer.invoke(
+            'renderer:set-collection-workspace',
+            collection.uid,
+            latestWorkspace.pathname || 'default'
+          );
+          if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+
+          if (selectionResult?.selected === true) {
+            openedCollectionPaths.push(collectionPath);
+          } else if (selectionResult?.requiresOpen === true) {
+            collectionPathsRequiringOpen.push(collectionPath);
+          } else {
+            throw new Error('Collection workspace selection returned an invalid result');
+          }
+        }
+
+        if (collectionPathsRequiringOpen.length > 0) {
+          const openResult = await openCollectionsFunction(
+            collectionPathsRequiringOpen,
+            updatedWorkspace.pathname,
+            true
+          );
+          if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+          const validatedCollectionPaths = recordOpenResult(openResult, collectionPathsRequiringOpen);
+
+          for (const collectionPath of validatedCollectionPaths) {
+            if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+
+            const latestWorkspace = getState().workspaces.workspaces.find((item) => item.uid === workspace.uid);
+            const collection = getState().collections.collections.find(
+              (item) => areFileSystemPathsEqual(item.pathname, collectionPath)
+            );
+            if (!collection || !workspaceContainsCollection(latestWorkspace, collectionPath)) {
+              unopenedCollectionPaths.add(getFileSystemPathKey(collectionPath));
+              continue;
+            }
+
+            await dispatch(mountCollection({
+              collectionUid: collection.uid,
+              collectionPathname: collection.pathname,
+              brunoConfig: collection.brunoConfig,
+              skipTabRestore: true,
+              workspacePathname: latestWorkspace.pathname || null
+            }));
+            if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
+          }
         }
       }
     }
 
-    const unopenableCollections = await dispatch(loadUnopenableWorkspaceCollections(workspace.uid));
+    const unopenableCollections = await dispatch(loadUnopenableWorkspaceCollections(workspace.uid, isCurrent));
+    if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
 
     unopenableCollections
       .filter((collection) => collection?.path)
-      .forEach((collection) => unopenedCollectionPaths.add(normalizePath(collection.path)));
+      .forEach((collection) => unopenedCollectionPaths.add(getFileSystemPathKey(collection.path)));
 
     if (unopenedCollectionPaths.size > 0) {
       const unopenedCount = unopenedCollectionPaths.size;
@@ -411,14 +619,17 @@ const loadWorkspaceCollectionsForSwitch = async (dispatch, workspace) => {
     }
 
     // Load API specs for this workspace
-    await dispatch(loadWorkspaceApiSpecs(workspace.uid));
+    await dispatch(loadWorkspaceApiSpecs(workspace.uid, isCurrent));
+    if (!isCurrent()) return { updatedWorkspace, openedCollectionPaths };
 
     return {
       updatedWorkspace,
       openedCollectionPaths
     };
   } catch (error) {
-    console.error('Failed to load workspace collections:', error);
+    if (isCurrent()) {
+      console.error('Failed to load workspace collections:', error);
+    }
 
     return {
       updatedWorkspace,
@@ -484,20 +695,30 @@ export const hydrateSnapshotForOpenedCollection = (collectionPathname) => {
 
     const state = getState();
     const snapshotHydration = state.app.snapshotHydration;
+    const switchGeneration = getWorkspaceSwitchGeneration();
 
     if (!snapshotHydration?.workspaceUid) {
       return;
     }
 
-    if (state.workspaces.activeWorkspaceUid !== snapshotHydration.workspaceUid) {
+    const hydrationStartedAt = snapshotHydration.startedAt;
+    const isCurrent = () => {
+      const currentState = getState();
+      return switchGeneration === getWorkspaceSwitchGeneration()
+        && currentState.workspaces.activeWorkspaceUid === snapshotHydration.workspaceUid
+        && currentState.app.snapshotHydration?.workspaceUid === snapshotHydration.workspaceUid
+        && currentState.app.snapshotHydration?.startedAt === hydrationStartedAt;
+    };
+
+    if (!isCurrent()) {
       clearSnapshotHydrationTimeout();
       dispatch(clearSnapshotHydrationSession());
       return;
     }
 
-    const normalizedCollectionPath = normalizePath(collectionPathname);
+    const collectionPathKey = getFileSystemPathKey(collectionPathname);
     const isPendingHydration = snapshotHydration.pendingCollectionPathnames.some(
-      (pathname) => normalizePath(pathname) === normalizedCollectionPath
+      (pathname) => getFileSystemPathKey(pathname) === collectionPathKey
     );
 
     if (!isPendingHydration) {
@@ -505,7 +726,7 @@ export const hydrateSnapshotForOpenedCollection = (collectionPathname) => {
     }
 
     const collection = state.collections.collections.find(
-      (c) => c.pathname && normalizePath(c.pathname) === normalizedCollectionPath
+      (candidate) => candidate.pathname && areFileSystemPathsEqual(candidate.pathname, collectionPathname)
     );
 
     if (!collection) {
@@ -515,11 +736,12 @@ export const hydrateSnapshotForOpenedCollection = (collectionPathname) => {
     const activeWorkspace = state.workspaces.workspaces.find((w) => w.uid === snapshotHydration.workspaceUid);
     const activeWorkspacePathname = activeWorkspace?.pathname || null;
 
-    await hydrateTabs([collection], dispatch, restoreTabs, null, activeWorkspacePathname);
+    await hydrateTabs([collection], dispatch, restoreTabs, null, activeWorkspacePathname, isCurrent);
+    if (!isCurrent()) return;
 
     if (
       snapshotHydration.activeCollectionPathname
-      && normalizePath(snapshotHydration.activeCollectionPathname) === normalizedCollectionPath
+      && areFileSystemPathsEqual(snapshotHydration.activeCollectionPathname, collectionPathname)
     ) {
       dispatch(expandCollection(collection.uid));
 
@@ -531,15 +753,20 @@ export const hydrateSnapshotForOpenedCollection = (collectionPathname) => {
           brunoConfig: collection.brunoConfig,
           skipTabRestore: true,
           workspacePathname: activeWorkspacePathname
-        })).catch((err) => console.error('Failed to mount active collection:', err));
+        })).catch((err) => {
+          if (isCurrent()) console.error('Failed to mount active collection:', err);
+        });
+        if (!isCurrent()) return;
       }
 
       const activeTab = await getActiveTabFromSnapshot(
         collection.pathname,
         collection,
         null,
-        activeWorkspacePathname
+        activeWorkspacePathname,
+        isCurrent
       );
+      if (!isCurrent()) return;
       if (activeTab) {
         dispatch(addTab(activeTab));
       }
@@ -550,15 +777,17 @@ export const hydrateSnapshotForOpenedCollection = (collectionPathname) => {
   };
 };
 
-export const loadWorkspaceApiSpecs = (workspaceUid) => {
+export const loadWorkspaceApiSpecs = (workspaceUid, isCurrent = () => true) => {
   return async (dispatch, getState) => {
     try {
+      if (!isCurrent()) return;
       const workspace = getState().workspaces.workspaces.find((w) => w.uid === workspaceUid);
       if (!workspace || !workspace.pathname) {
         return;
       }
 
       const apiSpecs = await ipcRenderer.invoke('renderer:load-workspace-apispecs', workspace.pathname);
+      if (!isCurrent()) return;
 
       dispatch(updateWorkspace({
         uid: workspaceUid,
@@ -571,28 +800,41 @@ export const loadWorkspaceApiSpecs = (workspaceUid) => {
       const alreadyOpenApiSpecs = allApiSpecs.map((a) => normalizePath(a.pathname));
 
       for (const apiSpec of apiSpecs) {
+        if (!isCurrent()) return;
         if (apiSpec.path && !alreadyOpenApiSpecs.includes(normalizePath(apiSpec.path))) {
           try {
             await ipcRenderer.invoke('renderer:open-api-spec-file', apiSpec.path, workspace.pathname);
+            if (!isCurrent()) return;
           } catch (error) {
-            console.error('Error opening API spec:', error);
+            if (isCurrent()) {
+              console.error('Error opening API spec:', error);
+            }
           }
         }
       }
     } catch (error) {
-      console.error('Error loading workspace API specs:', error);
+      if (isCurrent()) {
+        console.error('Error loading workspace API specs:', error);
+      }
     }
   };
 };
 
 export const switchWorkspace = (workspaceUid) => {
   return async (dispatch, getState) => {
+    const switchGeneration = advanceWorkspaceSwitchGeneration();
+    const isCurrent = () => (
+      switchGeneration === getWorkspaceSwitchGeneration()
+      && getState().workspaces.activeWorkspaceUid === workspaceUid
+    );
+
     dispatch(closeAiSidebar());
     clearSnapshotHydrationTimeout();
     dispatch(setSnapshotReady(false));
     dispatch(clearSnapshotHydrationSession());
     try {
       dispatch(setActiveWorkspace(workspaceUid));
+      if (!isCurrent()) return;
 
       const workspace = getState().workspaces.workspaces.find((w) => w.uid === workspaceUid);
       if (!workspace) {
@@ -600,6 +842,7 @@ export const switchWorkspace = (workspaceUid) => {
       }
 
       const fullSnapshot = await ipcRenderer.invoke('renderer:snapshot:get').catch(() => null);
+      if (!isCurrent()) return;
       const snapshotLookups = hydrateSnapshotLookups(fullSnapshot || {});
       const workspaceSnapshot = workspace.pathname
         ? snapshotLookups.workspacesByPath[normalizePath(workspace.pathname)] || null
@@ -612,6 +855,7 @@ export const switchWorkspace = (workspaceUid) => {
         workspaceUid,
         workspacePath: workspace.pathname
       }).catch(() => null);
+      if (!isCurrent()) return;
 
       dispatch(updateGlobalEnvironments({
         globalEnvironments: envResult?.globalEnvironments || [],
@@ -619,11 +863,20 @@ export const switchWorkspace = (workspaceUid) => {
       }));
 
       // Mount scratch collection and load workspace collections
-      const scratchCollection = await dispatch(mountScratchCollection(workspaceUid));
-      const { updatedWorkspace, openedCollectionPaths } = await loadWorkspaceCollectionsForSwitch(dispatch, workspace);
+      const scratchCollection = await dispatch(mountScratchCollection(workspaceUid, isCurrent, switchGeneration));
+      if (!isCurrent()) return;
+      const { updatedWorkspace, openedCollectionPaths } = await loadWorkspaceCollectionsForSwitch(
+        dispatch,
+        getState,
+        workspace,
+        switchGeneration,
+        isCurrent
+      );
+      if (!isCurrent()) return;
 
       if (workspace.pathname) {
         await dispatch(hydrateMockServerInstances(workspace.pathname, workspaceUid));
+        if (!isCurrent()) return;
       }
 
       const latestWorkspace = updatedWorkspace || getState().workspaces.workspaces.find((w) => w.uid === workspaceUid);
@@ -631,34 +884,44 @@ export const switchWorkspace = (workspaceUid) => {
         (latestWorkspace?.collections || [])
           .map((workspaceCollection) => workspaceCollection.path)
           .filter(Boolean)
-          .map((collectionPath) => [normalizePath(collectionPath), collectionPath])
+          .map((collectionPath) => [getFileSystemPathKey(collectionPath), collectionPath])
       ).values()];
       const workspaceCollectionPathSet = new Set(
-        workspaceCollectionPaths.map((collectionPath) => normalizePath(collectionPath))
+        workspaceCollectionPaths.map((collectionPath) => getFileSystemPathKey(collectionPath))
       );
 
       // Hydrate tabs for workspace collections currently present in Redux
       const collections = getState().collections.collections.filter(
         (c) => c.pathname
           && c.uid !== scratchCollection?.uid
-          && workspaceCollectionPathSet.has(normalizePath(c.pathname))
+          && workspaceCollectionPathSet.has(getFileSystemPathKey(c.pathname))
       );
-      await hydrateTabs(collections, dispatch, restoreTabs, snapshotLookups, workspace.pathname || null);
+      await hydrateTabs(
+        collections,
+        dispatch,
+        restoreTabs,
+        snapshotLookups,
+        workspace.pathname || null,
+        isCurrent
+      );
+      if (!isCurrent()) return;
 
       // Restore each collection's workspace-scoped selected environment, so the same
       // collection open under two workspaces restores its own environment per workspace.
-      await Promise.all(collections.map((collection) => {
+      for (const collection of collections) {
+        if (!isCurrent()) return;
         const collectionSnapshotState = getCollectionSnapshotFromLookups(
           collection.pathname,
           snapshotLookups,
           workspace.pathname || null
         );
-        return dispatch(hydrateCollectionWithUiStateSnapshot(
+        await dispatch(hydrateCollectionWithUiStateSnapshot(
           collectionSnapshotState
             ? { pathname: collection.pathname, ...collectionSnapshotState, hasSnapshotEntry: true }
             : { pathname: collection.pathname, hasSnapshotEntry: false }
         ));
-      }));
+        if (!isCurrent()) return;
+      }
 
       let requestedWorkspaceTabType = null;
 
@@ -682,7 +945,9 @@ export const switchWorkspace = (workspaceUid) => {
       // Restore active collection from snapshot using lastActiveCollectionPathname
       const lastActiveCollectionPathname = workspaceSnapshot?.lastActiveCollectionPathname || null;
       const activeCollection = lastActiveCollectionPathname
-        ? getState().collections.collections.find((c) => normalizePath(c.pathname) === normalizePath(lastActiveCollectionPathname))
+        ? getState().collections.collections.find(
+            (candidate) => areFileSystemPathsEqual(candidate.pathname, lastActiveCollectionPathname)
+          )
         : null;
 
       if (activeCollection) {
@@ -696,7 +961,10 @@ export const switchWorkspace = (workspaceUid) => {
             brunoConfig: activeCollection.brunoConfig,
             skipTabRestore: true,
             workspacePathname: workspace.pathname || null
-          })).catch((err) => console.error('Failed to mount active collection:', err));
+          })).catch((err) => {
+            if (isCurrent()) console.error('Failed to mount active collection:', err);
+          });
+          if (!isCurrent()) return;
         }
 
         // Focus the active tab from the collection's tab snapshot
@@ -704,8 +972,10 @@ export const switchWorkspace = (workspaceUid) => {
           activeCollection.pathname,
           activeCollection,
           snapshotLookups,
-          workspace.pathname || null
+          workspace.pathname || null,
+          isCurrent
         );
+        if (!isCurrent()) return;
 
         if (activeTab) {
           dispatch(addTab(activeTab));
@@ -719,8 +989,8 @@ export const switchWorkspace = (workspaceUid) => {
 
       const openWorkspaceCollectionPaths = new Set(
         getState().collections.collections
-          .filter((c) => c.pathname && workspaceCollectionPathSet.has(normalizePath(c.pathname)))
-          .map((c) => normalizePath(c.pathname))
+          .filter((c) => c.pathname && workspaceCollectionPathSet.has(getFileSystemPathKey(c.pathname)))
+          .map((c) => getFileSystemPathKey(c.pathname))
       );
 
       const expectedHydrationCollectionPathnames = Array.isArray(openedCollectionPaths) && openedCollectionPaths.length > 0
@@ -728,7 +998,7 @@ export const switchWorkspace = (workspaceUid) => {
         : [];
 
       const pendingCollectionPathnames = expectedHydrationCollectionPathnames
-        .filter((collectionPath) => !openWorkspaceCollectionPaths.has(normalizePath(collectionPath)));
+        .filter((collectionPath) => !openWorkspaceCollectionPaths.has(getFileSystemPathKey(collectionPath)));
 
       dispatch(startSnapshotHydrationSession({
         workspaceUid,
@@ -741,8 +1011,11 @@ export const switchWorkspace = (workspaceUid) => {
         scheduleSnapshotHydrationTimeout(dispatch, getState, workspaceUid);
       }
     } catch (error) {
-      console.error('Failed to switch workspace:', error);
+      if (isCurrent()) {
+        console.error('Failed to switch workspace:', error);
+      }
     } finally {
+      if (!isCurrent()) return;
       const state = getState();
       const hasHydrationSession = Boolean(state.app.snapshotHydration?.workspaceUid);
       if (!state.app.snapshotReady && !hasHydrationSession) {
@@ -752,9 +1025,10 @@ export const switchWorkspace = (workspaceUid) => {
   };
 };
 
-export const loadWorkspaceCollections = (workspaceUid, force = false) => {
+export const loadWorkspaceCollections = (workspaceUid, force = false, isCurrent = () => true) => {
   return async (dispatch, getState) => {
     try {
+      if (!isCurrent()) return [];
       const workspace = getState().workspaces.workspaces.find((w) => w.uid === workspaceUid);
       if (!workspace) {
         throw new Error('Workspace not found');
@@ -774,6 +1048,7 @@ export const loadWorkspaceCollections = (workspaceUid, force = false) => {
 
       if (workspace.pathname) {
         const rawCollections = await ipcRenderer.invoke('renderer:load-workspace-collections', workspace.pathname);
+        if (!isCurrent()) return [];
 
         collections = rawCollections.map((collection) => {
           return {
@@ -791,14 +1066,17 @@ export const loadWorkspaceCollections = (workspaceUid, force = false) => {
 
       return collections;
     } catch (error) {
-      dispatch(updateWorkspaceLoadingState({ workspaceUid, loadingState: 'error' }));
+      if (isCurrent()) {
+        dispatch(updateWorkspaceLoadingState({ workspaceUid, loadingState: 'error' }));
+      }
       throw error;
     }
   };
 };
 
-export const loadUnopenableWorkspaceCollections = (workspaceUid) => {
+export const loadUnopenableWorkspaceCollections = (workspaceUid, isCurrent = () => true) => {
   return async (dispatch, getState) => {
+    if (!isCurrent()) return [];
     const workspace = getState().workspaces.workspaces.find((w) => w.uid === workspaceUid);
     if (!workspace?.pathname) {
       return [];
@@ -807,9 +1085,13 @@ export const loadUnopenableWorkspaceCollections = (workspaceUid) => {
     const unopenableCollections = await ipcRenderer
       .invoke('renderer:load-unopenable-workspace-collections', workspace.pathname)
       .catch((error) => {
-        console.warn('Failed to identify which workspace collections cannot be opened', error);
+        if (isCurrent()) {
+          console.warn('Failed to identify which workspace collections cannot be opened', error);
+        }
         return [];
       });
+
+    if (!isCurrent()) return [];
 
     dispatch(updateWorkspace({ uid: workspaceUid, unopenableCollections }));
 
@@ -954,6 +1236,8 @@ export const workspaceOpenedEvent = (workspacePath, workspaceUid, workspaceConfi
 
 export const workspaceConfigUpdatedEvent = (workspacePath, workspaceUid, workspaceConfig) => {
   return async (dispatch, getState) => {
+    const switchGeneration = getWorkspaceSwitchGeneration();
+
     if (!workspaceConfig) {
       return;
     }
@@ -972,22 +1256,26 @@ export const workspaceConfigUpdatedEvent = (workspacePath, workspaceUid, workspa
         await dispatch(loadUnopenableWorkspaceCollections(workspaceUid));
 
         const workspace = getState().workspaces.workspaces.find((w) => w.uid === workspaceUid);
-        const openCollections = getState().collections.collections.map((c) => normalizePath(c.pathname));
+        const openCollections = getState().collections.collections.map((c) => getFileSystemPathKey(c.pathname));
 
         if (workspace?.collections?.length > 0) {
           const newCollectionPaths = workspace.collections
             .filter((workspaceCollection) => !workspaceCollection.notFoundLocally)
             .map((workspaceCollection) => workspaceCollection.path)
-            .filter((collectionPath) => collectionPath && !openCollections.includes(normalizePath(collectionPath)));
+            .filter((collectionPath) => collectionPath && !openCollections.includes(getFileSystemPathKey(collectionPath)));
 
           // Deduplicate paths to prevent "collection already opened" toast
           const uniqueNewCollectionPaths = [...new Map(
-            newCollectionPaths.map((p) => [normalizePath(p), p])
+            newCollectionPaths.map((p) => [getFileSystemPathKey(p), p])
           ).values()];
 
           if (uniqueNewCollectionPaths.length > 0) {
             try {
-              await dispatch(openMultipleCollections(uniqueNewCollectionPaths, { workspacePath: workspace.pathname }));
+              await dispatch(openMultipleCollections(uniqueNewCollectionPaths, {
+                workspacePath: workspace.pathname,
+                workspaceUid,
+                switchGeneration
+              }));
             } catch (error) {
             }
           }
@@ -1090,7 +1378,7 @@ export const closeWorkspaceAction = (workspaceUid) => {
       await ipcRenderer.invoke('renderer:close-workspace', workspace.pathname);
 
       if (workspace.scratchCollectionUid) {
-        dispatch(removeCollection({ collectionUid: workspace.scratchCollectionUid }));
+        await dispatch(removeCollectionAction(workspace.scratchCollectionUid));
       }
 
       const wasActive = getState().workspaces.activeWorkspaceUid === workspaceUid;
@@ -1416,8 +1704,9 @@ export const getScratchCollection = (workspaceUid) => {
 /**
  * Mount scratch collection for a workspace
  */
-export const mountScratchCollection = (workspaceUid) => {
+export const mountScratchCollection = (workspaceUid, isCurrent = () => true, mountGeneration = Date.now()) => {
   return async (dispatch, getState) => {
+    if (!isCurrent()) return null;
     const state = getState();
     const workspace = state.workspaces.workspaces.find((w) => w.uid === workspaceUid);
 
@@ -1434,14 +1723,34 @@ export const mountScratchCollection = (workspaceUid) => {
       }
     }
 
+    let tempDirectoryPath = null;
+    let scratchCollectionUid = null;
+    let cleanupRequested = false;
+    const scratchMountAuthority = { backend: 'v1', generation: 2 };
+    const cleanupScratchMount = async () => {
+      if (cleanupRequested || !scratchCollectionUid || !tempDirectoryPath) return;
+      cleanupRequested = true;
+      await ipcRenderer.invoke('renderer:abort-collection-mount', {
+        backend: scratchMountAuthority.backend,
+        collectionUid: scratchCollectionUid,
+        collectionPathname: tempDirectoryPath,
+        generation: scratchMountAuthority.generation
+      }).catch(() => {});
+    };
+
     try {
-      const tempDirectoryPath = await ipcRenderer.invoke('renderer:mount-workspace-scratch', {
+      tempDirectoryPath = await ipcRenderer.invoke('renderer:mount-workspace-scratch', {
         workspaceUid,
-        workspacePath: workspace.pathname || 'default'
+        workspacePath: workspace.pathname || 'default',
+        switchGeneration: mountGeneration
       });
 
-      const { generateUidBasedOnHash } = await import('utils/common');
-      const scratchCollectionUid = generateUidBasedOnHash(tempDirectoryPath);
+      const { generateCollectionUid } = await import('utils/common');
+      scratchCollectionUid = generateCollectionUid(tempDirectoryPath);
+      if (!isCurrent()) {
+        await cleanupScratchMount();
+        return null;
+      }
 
       const brunoConfig = {
         opencollection: '1.0.0',
@@ -1455,22 +1764,43 @@ export const mountScratchCollection = (workspaceUid) => {
         await ipcRenderer.invoke('renderer:mount-collection-v2', {
           collectionUid: scratchCollectionUid,
           collectionPathname: tempDirectoryPath,
-          brunoConfig
+          brunoConfig,
+          generation: 3
         });
+        scratchMountAuthority.backend = 'v2';
+        scratchMountAuthority.generation = 3;
+        if (!isCurrent()) {
+          await cleanupScratchMount();
+          return null;
+        }
       } else {
         await ipcRenderer.invoke('renderer:add-collection-watcher', {
           collectionPath: tempDirectoryPath,
           collectionUid: scratchCollectionUid,
-          brunoConfig
+          brunoConfig,
+          generation: 2
         });
+        if (!isCurrent()) {
+          await cleanupScratchMount();
+          return null;
+        }
       }
 
       // Map scratch collection to workspace so getProcessEnvVars can resolve workspace .env values
       if (workspace.pathname) {
         await ipcRenderer.invoke('renderer:set-collection-workspace', scratchCollectionUid, workspace.pathname);
+        if (!isCurrent()) {
+          await cleanupScratchMount();
+          return null;
+        }
       }
 
       await dispatch(openScratchCollectionEvent(scratchCollectionUid, tempDirectoryPath, brunoConfig));
+      if (!isCurrent()) {
+        dispatch(removeCollection({ collectionUid: scratchCollectionUid }));
+        await cleanupScratchMount();
+        return null;
+      }
 
       dispatch(setWorkspaceScratchCollection({
         workspaceUid,
@@ -1483,12 +1813,22 @@ export const mountScratchCollection = (workspaceUid) => {
         pathname: tempDirectoryPath
       }));
 
-      dispatch(updateCollectionMountStatus({ collectionUid: scratchCollectionUid, mountStatus: 'mounted' }));
+      dispatch(updateCollectionMountStatus({
+        collectionUid: scratchCollectionUid,
+        mountStatus: 'mounted',
+        mountGeneration,
+        mountBackend: scratchMountAuthority.backend,
+        mountBackendGeneration: scratchMountAuthority.generation,
+        replaceMountOwner: true
+      }));
 
       return { uid: scratchCollectionUid, pathname: tempDirectoryPath };
     } catch (error) {
-      console.error('Error mounting scratch collection:', error);
-      if (workspace.scratchCollectionUid) {
+      await cleanupScratchMount();
+      if (isCurrent()) {
+        console.error('Error mounting scratch collection:', error);
+      }
+      if (isCurrent() && workspace.scratchCollectionUid) {
         dispatch(updateCollectionMountStatus({ collectionUid: workspace.scratchCollectionUid, mountStatus: 'unmounted' }));
       }
       return null;

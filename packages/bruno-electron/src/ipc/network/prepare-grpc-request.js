@@ -1,7 +1,6 @@
 const { cloneDeep, each, get } = require('lodash');
 const interpolateVars = require('./interpolate-vars');
 const { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth, getFormattedCollectionOauth2Credentials } = require('../../utils/collection');
-const { getProcessEnvVars } = require('../../store/process-env');
 const { getOAuth2TokenUsingPasswordCredentials, getOAuth2TokenUsingClientCredentials, getOAuth2TokenUsingAuthorizationCode } = require('../../utils/oauth2');
 const { setAuthHeaders } = require('./prepare-request');
 const { getCertsAndProxyConfig } = require('./cert-utils');
@@ -117,7 +116,7 @@ const configureRequest = async (grpcRequest, request, collection, envVars, runti
   }
 };
 
-const prepareGrpcRequest = async (item, collection, environment, runtimeVariables) => {
+const prepareGrpcRequest = async (item, collection, environment, runtimeVariables, processEnvVars = {}) => {
   const request = item.draft ? item.draft.request : item.request;
   const collectionRoot = collection?.draft?.root ? get(collection, 'draft.root', {}) : get(collection, 'root', {});
   const headers = {};
@@ -142,7 +141,6 @@ const prepareGrpcRequest = async (item, collection, environment, runtimeVariable
     }
   });
 
-  const processEnvVars = getProcessEnvVars(collection.uid);
   const envVars = getEnvVars(environment);
 
   let grpcRequest = {

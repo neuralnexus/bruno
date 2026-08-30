@@ -1,0 +1,9 @@
+info:
+  name: Tenant Requests
+  type: folder
+  seq: 1
+
+request:
+  headers:
+    - name: x-duplicate-folder
+      value: retained

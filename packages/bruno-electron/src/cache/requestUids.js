@@ -35,8 +35,70 @@ const moveRequestUid = (oldPathname, newPathname) => {
   }
 };
 
-const deleteRequestUid = (pathname) => {
-  requestUids.delete(pathname);
+const normalizeForComparison = (pathname) => {
+  const normalized = path.normalize(pathname);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+};
+
+const isSameOrDescendantPath = (candidate, root) => {
+  const normalizedCandidate = normalizeForComparison(candidate);
+  const normalizedRoot = normalizeForComparison(root);
+  return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(normalizedRoot + path.sep);
+};
+
+const getExampleOwner = (exampleKey, requestPaths) => {
+  const normalizedExampleKey = normalizeForComparison(exampleKey);
+  return requestPaths.find((requestPath) => {
+    const normalizedRequestPath = normalizeForComparison(requestPath);
+    const prefix = `${normalizedRequestPath}-`;
+    return normalizedExampleKey.startsWith(prefix) && /^\d+$/.test(normalizedExampleKey.slice(prefix.length));
+  });
+};
+
+const moveRequestUidsUnderPath = (oldPathname, newPathname) => {
+  const oldRoot = path.normalize(oldPathname);
+  const newRoot = path.normalize(newPathname);
+  const movedPaths = [];
+
+  for (const [key, uid] of Array.from(requestUids.entries())) {
+    const normalizedKey = path.normalize(key);
+    if (isSameOrDescendantPath(normalizedKey, oldRoot)) {
+      const newKey = path.join(newRoot, path.relative(oldRoot, normalizedKey));
+      movedPaths.push({ oldKey: key, newKey });
+      requestUids.delete(key);
+      requestUids.set(newKey, uid);
+    }
+  }
+
+  for (const [key, uid] of Array.from(exampleUids.entries())) {
+    const owner = getExampleOwner(key, movedPaths.map(({ oldKey }) => oldKey));
+    if (!owner) continue;
+    const movedOwner = movedPaths.find(({ oldKey }) => oldKey === owner);
+    exampleUids.delete(key);
+    exampleUids.set(movedOwner.newKey + path.normalize(key).slice(path.normalize(owner).length), uid);
+  }
+};
+
+const deleteRequestUidsUnderPath = (pathname, { caseSensitive = false } = {}) => {
+  const root = path.normalize(pathname);
+  const deletedRequestPaths = [];
+
+  for (const key of requestUids.keys()) {
+    const normalizedKey = path.normalize(key);
+    const isMatch = caseSensitive
+      ? normalizedKey === root || normalizedKey.startsWith(root + path.sep)
+      : isSameOrDescendantPath(normalizedKey, root);
+    if (isMatch) {
+      deletedRequestPaths.push(key);
+      requestUids.delete(key);
+    }
+  }
+
+  for (const key of exampleUids.keys()) {
+    if (getExampleOwner(key, deletedRequestPaths)) {
+      exampleUids.delete(key);
+    }
+  }
 };
 
 /**
@@ -47,16 +109,19 @@ const deleteRequestUid = (pathname) => {
  */
 const clearRequestUidsForCollection = (collectionPath) => {
   const root = path.resolve(collectionPath);
-  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  const comparisonRoot = normalizeForComparison(root);
+  const prefix = comparisonRoot.endsWith(path.sep) ? comparisonRoot : comparisonRoot + path.sep;
 
   for (const key of requestUids.keys()) {
-    if (key === root || key.startsWith(prefix)) {
+    const comparisonKey = normalizeForComparison(key);
+    if (comparisonKey === comparisonRoot || comparisonKey.startsWith(prefix)) {
       requestUids.delete(key);
     }
   }
 
   for (const key of exampleUids.keys()) {
-    if (key === root || key.startsWith(prefix)) {
+    const comparisonKey = normalizeForComparison(key);
+    if (comparisonKey === comparisonRoot || comparisonKey.startsWith(prefix)) {
       exampleUids.delete(key);
     }
   }
@@ -99,7 +164,8 @@ const syncExampleUidsCache = (pathname, examples = []) => {
 module.exports = {
   getRequestUid,
   moveRequestUid,
-  deleteRequestUid,
+  moveRequestUidsUnderPath,
+  deleteRequestUidsUnderPath,
   getExampleUid,
   syncExampleUidsCache,
   clearRequestUidsForCollection

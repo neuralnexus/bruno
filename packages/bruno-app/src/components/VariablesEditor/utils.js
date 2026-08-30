@@ -1,5 +1,5 @@
 import { getDataTypeFromValue, toDisplayString } from '@usebruno/common/utils';
-import { getScopedStorageKey } from 'components/CodeEditor/state-persistence';
+import { getScopedStorageKey } from 'providers/App/CodeEditorPersistence';
 import { VARIABLE_REFERENCE_PATTERN } from './constants';
 
 export const isObjectOrArray = (value) => getDataTypeFromValue(value) === 'object';

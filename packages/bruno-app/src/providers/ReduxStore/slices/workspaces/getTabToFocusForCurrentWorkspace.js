@@ -1,7 +1,7 @@
 import filter from 'lodash/filter';
 import find from 'lodash/find';
 import last from 'lodash/last';
-import { normalizePath } from 'utils/common/path';
+import { getFileSystemPathKey } from 'utils/common/path';
 
 /**
  * Returns the set of collection UIDs that belong to the given workspace
@@ -18,11 +18,11 @@ export function getWorkspaceCollectionUids(state, workspace) {
   const workspacePaths = new Set(
     (workspace.collections || [])
       .filter((wc) => wc.path)
-      .map((wc) => normalizePath(wc.path))
+      .map((wc) => getFileSystemPathKey(wc.path))
   );
   state.collections?.collections?.forEach((c) => {
     if (!c.pathname) return;
-    if (workspacePaths.has(normalizePath(c.pathname))) {
+    if (workspacePaths.has(getFileSystemPathKey(c.pathname))) {
       uids.add(c.uid);
     }
   });

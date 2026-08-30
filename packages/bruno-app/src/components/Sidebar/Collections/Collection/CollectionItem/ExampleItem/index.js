@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import { useDispatch, useSelector, useStore } from 'react-redux';
 import { addTab, makeTabPermanent } from 'providers/ReduxStore/slices/tabs';
 import {
   updateResponseExample,
@@ -7,6 +7,15 @@ import {
 } from 'providers/ReduxStore/slices/collections';
 import { saveRequest } from 'providers/ReduxStore/slices/collections/actions';
 import { insertTaskIntoQueue } from 'providers/ReduxStore/slices/app';
+import {
+  armOpenRequestTaskTimeout,
+  cancelTask,
+  createTaskLifecycle,
+  getCollectionTaskScope,
+  isCollectionTaskScopeCurrent,
+  isTaskLifecyclePending,
+  taskTerminalStatus
+} from 'providers/ReduxStore/middlewares/tasks/utils';
 import { uuid } from 'utils/common';
 import { IconDots, IconEdit, IconCopy, IconTrash, IconCode } from '@tabler/icons';
 import ExampleIcon from 'components/Icons/ExampleIcon';
@@ -24,6 +33,7 @@ import { useSidebarAccordion } from 'components/Sidebar/SidebarAccordionContext'
 const ExampleItem = ({ example, item, collection }) => {
   const { dropdownContainerRef } = useSidebarAccordion();
   const dispatch = useDispatch();
+  const store = useStore();
   const activeTabUid = useSelector((state) => state.tabs?.activeTabUid);
   const isExampleActive = activeTabUid === example.uid;
   const [editName, setEditName] = useState(example.name || '');
@@ -80,6 +90,7 @@ const ExampleItem = ({ example, item, collection }) => {
     const existingExamples = item.draft?.examples || item.examples || [];
     const clonedExampleIndex = existingExamples.length;
     const clonedExampleUid = uuid();
+    const taskScope = getCollectionTaskScope(store.getState(), collection);
 
     dispatch(cloneResponseExample({
       itemUid: item.uid,
@@ -88,17 +99,45 @@ const ExampleItem = ({ example, item, collection }) => {
       clonedUid: clonedExampleUid
     }));
 
-    // Save the request
-    await dispatch(saveRequest(item.uid, collection.uid, true));
-
-    // Task middleware will track this and open the example in a new tab once the file is reloaded
+    const taskLifecycle = createTaskLifecycle(clonedExampleUid);
     dispatch(insertTaskIntoQueue({
       uid: clonedExampleUid,
+      taskLifecycleId: taskLifecycle.lifecycleId,
       type: 'OPEN_EXAMPLE',
       collectionUid: collection.uid,
+      ...taskScope,
       itemUid: item.uid,
       exampleIndex: clonedExampleIndex
     }));
+
+    try {
+      await dispatch(saveRequest(item.uid, collection.uid, true));
+    } catch (error) {
+      if (isTaskLifecyclePending(taskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: clonedExampleUid,
+          lifecycleId: taskLifecycle.lifecycleId,
+          reason: 'example clone write failed'
+        }));
+      }
+      throw error;
+    }
+
+    if (!isCollectionTaskScopeCurrent(store.getState(), collection, taskScope)) {
+      if (isTaskLifecyclePending(taskLifecycle)) {
+        dispatch(cancelTask({
+          taskUid: clonedExampleUid,
+          lifecycleId: taskLifecycle.lifecycleId,
+          status: taskTerminalStatus.INVALIDATED,
+          reason: 'example clone task scope changed'
+        }));
+      }
+    } else if (isTaskLifecyclePending(taskLifecycle)) {
+      dispatch(armOpenRequestTaskTimeout({
+        taskUid: clonedExampleUid,
+        lifecycleId: taskLifecycle.lifecycleId
+      }));
+    }
   };
 
   const handleDelete = () => {

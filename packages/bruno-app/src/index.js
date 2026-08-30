@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import App from './pages/index';
 import { DndProvider } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
+import { initializeCodeEditorPersistence } from 'providers/App/CodeEditorPersistence';
 
 const rootElement = document.getElementById('root');
 
@@ -35,6 +36,7 @@ const Main = () => {
 };
 
 if (rootElement) {
+  initializeCodeEditorPersistence();
   const root = ReactDOM.createRoot(rootElement);
   root.render(<Main />);
 }
